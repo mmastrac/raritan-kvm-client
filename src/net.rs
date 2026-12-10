@@ -157,13 +157,12 @@ fn connect(mut c: Connect, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake
                 return;
             };
             std::thread::spawn(move || {
-                let run = || -> Result<()> {
+                let connect = || -> Result<Box<dyn Stream>> {
                     let s = open(&host, port, tls, Duration::from_millis(500))?;
-                    let mut s = traced(s, debug, "vm", 4096, &password);
-                    let msp = Msp::new(&token, index, server_id, img.medium);
-                    run_media(&mut s, img, msp, commands)
+                    Ok(traced(s, debug, "vm", 4096, &password))
                 };
-                if let Err(e) = run() {
+                let new_msp = |img: &Image| Msp::new(&token, index, server_id, img.medium);
+                if let Err(e) = serve_media(connect, new_msp, img, commands) {
                     eprintln!("{e:#}");
                 }
             });
@@ -337,24 +336,63 @@ fn run_console(
     }
 }
 
-/// Runs a virtual media session until the KVM ends it or the connection drops.
+/// Serves virtual media, one MSP connection at a time: ejecting closes the
+/// connection (the drive disappears from the target), inserting after that
+/// opens a new one.
+fn serve_media<S: Read + Write + ?Sized>(
+    mut connect: impl FnMut() -> Result<Box<S>>,
+    new_msp: impl Fn(&Image) -> Msp,
+    mut img: Image,
+    commands: Receiver<Command>,
+) -> Result<()> {
+    loop {
+        let mut s = connect()?;
+        let msp = new_msp(&img);
+        run_media(&mut *s, &mut img, msp, &commands)?;
+        drop(s);
+        eprintln!("virtual media: ejected; the drive is disconnected from the target");
+        loop {
+            match commands.recv() {
+                Ok(Command::Eject) => eprintln!("virtual media: already ejected"),
+                Ok(Command::Insert) => match img.reopen() {
+                    Ok(()) => break,
+                    Err(e) => eprintln!("virtual media: {e:#}"),
+                },
+                Err(_) => return Ok(()),
+            }
+        }
+        eprintln!("virtual media: inserting {}", img.path);
+    }
+}
+
+/// Runs one MSP connection until the user ejects (Ok), or the KVM ends it or
+/// the connection drops (Err).
 fn run_media<S: Read + Write + ?Sized>(
     s: &mut S,
-    mut img: Image,
+    img: &mut Image,
     mut msp: Msp,
-    commands: Receiver<Command>,
+    commands: &Receiver<Command>,
 ) -> Result<()> {
     let mount_deadline = Instant::now() + Duration::from_secs(15);
     let mut last_check = Instant::now();
+    let mut insert_started: Option<Instant> = None;
     let mut reads = 0u64;
     let mut buf = Vec::new();
     let mut tmp = vec![0u8; 64 * 1024];
     loop {
-        // While mounted and idle, act on UI commands and on the image file
-        // being replaced.
-        if msp.is_idle() {
+        // While mounted, act on UI commands and on the image file being
+        // replaced; stop waiting for an insert the KVM doesn't answer.
+        if let Some(t) = insert_started {
+            if !msp.insert_pending() {
+                insert_started = None;
+            } else if t.elapsed() > Duration::from_secs(2) {
+                msp.insert_timed_out();
+                insert_started = None;
+            }
+        }
+        if msp.is_mounted() {
             let mut cmd = commands.try_recv().ok();
-            if cmd.is_none() && last_check.elapsed() > Duration::from_secs(1) {
+            if cmd.is_none() && msp.is_idle() && last_check.elapsed() > Duration::from_secs(1) {
                 last_check = Instant::now();
                 if img.changed_on_disk() {
                     eprintln!("virtual media: {} changed on disk", img.path);
@@ -364,13 +402,17 @@ fn run_media<S: Read + Write + ?Sized>(
             match cmd {
                 Some(Command::Eject) => {
                     eprintln!("virtual media: ejecting");
-                    msp.eject();
+                    return Ok(());
+                }
+                Some(Command::Insert) if !msp.is_idle() => {
+                    eprintln!("virtual media: busy with an insert; ignoring this one")
                 }
                 Some(Command::Insert) => {
                     eprintln!("virtual media: re-inserting");
                     match img.reopen() {
                         Ok(()) => {
                             msp.insert(img.medium);
+                            insert_started = Some(Instant::now());
                         }
                         Err(e) => eprintln!("virtual media: {e:#}; the drive is unchanged"),
                     }
@@ -405,13 +447,11 @@ fn run_media<S: Read + Write + ?Sized>(
                     };
                     msp.write_done(ok)?;
                 }
-                vmedia::Event::Ejected => eprintln!("virtual media: ejected"),
-                vmedia::Event::Inserted => {
+                // The KX II doesn't answer inserts; the disc is back either way.
+                vmedia::Event::Inserted | vmedia::Event::InsertUnanswered => {
                     eprintln!("virtual media: re-inserted {} ({} sectors)", img.path, img.medium.sectors)
                 }
-                vmedia::Event::ChangeRefused(why) => {
-                    eprintln!("virtual media: KVM refused the medium change ({why})")
-                }
+                vmedia::Event::InsertRefused(why) => eprintln!("virtual media: KVM refused the insert ({why})"),
             }
         }
         while let Some(m) = msp.poll_transmit() {
@@ -543,34 +583,79 @@ mod tests {
         }
     }
 
-    #[test]
-    fn media_reinsert_reopens_the_image() {
-        let path = std::env::temp_dir().join(format!("vm-net-test-{}.iso", std::process::id()));
-        std::fs::write(&path, vec![0u8; 2 * 2048]).unwrap();
-        let img = Image::open(path.to_str().unwrap(), true, false).unwrap();
-        let msp = Msp::new("t", 0, 23, img.medium);
-        std::fs::write(&path, vec![0u8; 5 * 2048]).unwrap(); // replaced before the insert
+    fn ok() -> Vec<u8> {
+        vec![128, 1, 0, 0, 0x32, 2, 0, 0]
+    }
 
-        let ok = vec![128, 1, 0, 0, 0x32, 2, 0, 0];
-        let chunks = [b"e-RIC MSP 01.06\n".to_vec(), ok.clone(), ok.clone(), ok.clone(), vec![3, 0, 0, 0, 0, 0, 0, 1]];
-        let mut f = Fake { chunks: chunks.into(), output: Vec::new() };
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Command::Insert).unwrap();
-        let err = run_media(&mut f, img, msp, rx).unwrap_err();
-        assert!(err.to_string().contains("ended the session"), "{err}");
+    fn req(medium: u8, last: u64) -> Vec<u8> {
+        let mut m = vec![1, 0, 0, 1, medium, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0];
+        m.extend(last.to_be_bytes());
+        m
+    }
 
-        let req = |medium: u8, last: u64| {
-            let mut m = vec![1, 0, 0, 1, medium, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0];
-            m.extend(last.to_be_bytes());
-            m
-        };
+    fn mount(last: u64) -> Vec<u8> {
         let mut want = vmedia::HELLO.to_vec();
         want.extend(b"e-RIC MSP 01.06\n");
         want.extend(vmedia::auth_message("t"));
-        want.extend(req(0, 1)); // mount
-        want.extend(req(255, 1)); // removal
-        want.extend(req(0, 4)); // insert, with the new size
+        want.extend(req(0, last));
+        want
+    }
+
+    fn iso(name: &str, sectors: usize) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("vm-net-{name}-{}.iso", std::process::id()));
+        std::fs::write(&path, vec![0u8; sectors * 2048]).unwrap();
+        path
+    }
+
+    #[test]
+    fn reinsert_reopens_the_image() {
+        let path = iso("reinsert", 2);
+        let mut img = Image::open(path.to_str().unwrap(), true, false).unwrap();
+        let msp = Msp::new("t", 0, 23, img.medium);
+        std::fs::write(&path, vec![0u8; 5 * 2048]).unwrap(); // replaced before the insert
+
+        let chunks = [b"e-RIC MSP 01.06\n".to_vec(), ok(), ok(), vec![3, 0, 0, 0, 0, 0, 0, 1]];
+        let mut f = Fake { chunks: chunks.into(), output: Vec::new() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Command::Insert).unwrap();
+        let err = run_media(&mut f, &mut img, msp, &rx).unwrap_err();
+        assert!(err.to_string().contains("ended the session"), "{err}");
+
+        let mut want = mount(1);
+        want.extend(req(255, 4)); // the "removed" request alone, with the new size
         assert_eq!(f.output, want);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn eject_closes_and_insert_reconnects() {
+        let path = iso("eject", 2);
+        let img = Image::open(path.to_str().unwrap(), true, false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut conns = 0;
+        let connect = || -> Result<Box<Fake>> {
+            conns += 1;
+            if conns > 2 {
+                bail!("no more connections");
+            }
+            // Eject once mounted; the second connection is ended by the KVM.
+            if conns == 1 {
+                tx.send(Command::Eject).unwrap();
+            }
+            let mut chunks = vec![b"e-RIC MSP 01.06\n".to_vec(), ok(), ok()];
+            if conns == 2 {
+                chunks.push(vec![3, 0, 0, 0, 0, 0, 0, 1]);
+            }
+            Ok(Box::new(Fake { chunks: chunks.into(), output: Vec::new() }))
+        };
+        let tx2 = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            tx2.send(Command::Insert).unwrap();
+        });
+        let err = serve_media(connect, |img: &Image| Msp::new("t", 0, 23, img.medium), img, rx).unwrap_err();
+        assert!(err.to_string().contains("ended the session"), "{err}");
+        assert_eq!(conns, 2);
         std::fs::remove_file(path).unwrap();
     }
 }

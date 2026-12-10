@@ -19,10 +19,15 @@
 //!   SendData (2) -> DataAck (130) for writes, Ping (4) -> Pong (5), Quit (3).
 //!
 //! The KVM emulates the drive itself: when the target ejects the disc the
-//! drive stays empty and nothing is sent to us. The client puts a disc back
-//! the way the vendor's VMCoreImpl does on a medium change: RequestConnection
-//! with medium type 255 ("removed"), then a normal RequestConnection (which
-//! the KX II doesn't acknowledge).
+//! drive stays empty and nothing is sent to us. Tested on a KX II (2.7.0):
+//! - RequestConnection with medium type 255 ("removed", what the vendor's
+//!   VMCoreImpl sends on a medium change) puts the disc back: the target
+//!   sees a medium change and the disc is readable. The KVM doesn't answer.
+//! - A second RequestConnection for the disc while it's mounted empties the
+//!   drive, so none is sent.
+//! - There's no request that leaves the drive empty; closing the connection
+//!   removes the whole USB drive from the target, which is how the client
+//!   ejects (see `net.rs`).
 //!
 //! Message layouts changed in 01.04 (bigger connection response/quit) and
 //! 01.06 (64-bit sector numbers); all three are handled.
@@ -90,11 +95,14 @@ pub enum Event {
     /// The target writes whole sectors from `start`: answer with
     /// [`Msp::write_done`].
     Write { start: u64, data: Vec<u8> },
-    /// A medium change started with [`Msp::eject`] / [`Msp::insert`] finished.
-    Ejected,
+    /// The KVM accepted an [`Msp::insert`].
     Inserted,
-    /// The KVM refused a medium change; the drive is as it was.
-    ChangeRefused(String),
+    /// The KVM refused an [`Msp::insert`]; the drive is as it was.
+    InsertRefused(String),
+    /// The KVM didn't answer an [`Msp::insert`] (see
+    /// [`Msp::insert_timed_out`]). The KX II never does, and the disc is
+    /// back anyway.
+    InsertUnanswered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,12 +128,6 @@ enum State {
     Mounted,
 }
 
-/// A medium change waiting for the KVM to acknowledge the removal.
-enum Change {
-    Eject,
-    Insert(Medium),
-}
-
 /// What the storage owes the KVM before parsing resumes.
 #[derive(Clone, Copy)]
 enum Waiting {
@@ -143,7 +145,8 @@ pub struct Msp {
     rx: Vec<u8>,
     tx: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
-    change: Option<Change>,
+    /// An insert is waiting for the KVM's answer.
+    inserting: bool,
     waiting: Option<Waiting>,
 }
 
@@ -164,7 +167,7 @@ impl Msp {
             rx: Vec::new(),
             tx: VecDeque::from([HELLO.to_vec()]),
             events: VecDeque::new(),
-            change: None,
+            inserting: false,
             waiting: None,
         }
     }
@@ -173,9 +176,21 @@ impl Msp {
         self.state == State::Mounted
     }
 
+    /// An insert is waiting for the KVM's answer.
+    pub fn insert_pending(&self) -> bool {
+        self.inserting
+    }
+
+    /// Stops waiting for the KVM to answer an insert.
+    pub fn insert_timed_out(&mut self) {
+        if std::mem::take(&mut self.inserting) {
+            self.events.push_back(Event::InsertUnanswered);
+        }
+    }
+
     /// Mounted, and no medium change or storage request in progress.
     pub fn is_idle(&self) -> bool {
-        self.is_mounted() && self.change.is_none() && self.waiting.is_none()
+        self.is_mounted() && !self.inserting && self.waiting.is_none()
     }
 
     pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
@@ -186,23 +201,16 @@ impl Msp {
         self.events.pop_front()
     }
 
-    /// Takes the disc out of the drive. Returns false if not idle.
-    pub fn eject(&mut self) -> bool {
-        self.start_change(Change::Eject)
-    }
-
-    /// Replaces the disc (or puts it back) with `medium`. Returns false if
-    /// not idle. Reads after the change completes are for the new medium.
+    /// Puts the disc back in the drive, now as `medium` (the image may have
+    /// changed): a RequestConnection with medium type 255, which makes the
+    /// target see a medium change. Returns false if not idle.
     pub fn insert(&mut self, medium: Medium) -> bool {
-        self.start_change(Change::Insert(medium))
-    }
-
-    fn start_change(&mut self, c: Change) -> bool {
         if !self.is_idle() {
             return false;
         }
+        self.medium = medium;
         self.tx.push_back(self.request(MEDIUM_REMOVED));
-        self.change = Some(c);
+        self.inserting = true;
         true
     }
 
@@ -307,19 +315,15 @@ impl Msp {
                         self.state = State::Mounted;
                         self.events.push_back(Event::Mounted);
                     }
-                    // Reply to a medium change we started.
-                    _ => match self.change.take() {
-                        Some(_) if !ok => self.events.push_back(Event::ChangeRefused(why())),
-                        Some(Change::Eject) => self.events.push_back(Event::Ejected),
-                        Some(Change::Insert(medium)) => {
-                            self.medium = medium;
-                            // The KX II doesn't acknowledge the insert itself.
-                            self.tx.push_back(self.request(medium.kind()));
+                    // Reply to an insert we started (if the KVM ever sends one).
+                    _ => {
+                        let inserting = std::mem::take(&mut self.inserting);
+                        if !ok {
+                            self.events.push_back(Event::InsertRefused(why()));
+                        } else if inserting {
                             self.events.push_back(Event::Inserted);
                         }
-                        None if ok => {}
-                        None => self.events.push_back(Event::ChangeRefused(why())),
-                    },
+                    }
                 }
             }
             129 => {
@@ -545,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn reinsert_sends_removal_then_insert() {
+    fn insert_sends_only_the_removed_request() {
         let mut msp = Msp::new("t", 1, 23, cd(2));
         let mut kvm = b"e-RIC MSP 01.06\n".to_vec();
         kvm.extend(OK_V06); // login
@@ -553,23 +557,31 @@ mod tests {
         run(&mut msp, &kvm).1.unwrap();
         assert!(msp.is_idle());
         assert!(msp.insert(cd(5)));
-        assert!(!msp.eject(), "one change at a time");
-        let (out, result) = run(&mut msp, &[4]); // a ping mid-change must not stall
-        result.unwrap();
-        let (out2, result) = run(&mut msp, &OK_V06); // removal acked
+        assert!(!msp.insert(cd(5)), "one insert at a time");
+        let (out, result) = run(&mut msp, &[4]); // a ping mid-insert must not stall
         result.unwrap();
 
-        let req = |medium: u8, last: u64| {
-            let mut m = vec![1, 1, 0, 1, medium, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0];
-            m.extend(last.to_be_bytes());
-            m
-        };
-        let mut want = req(MEDIUM_REMOVED, 1);
-        want.push(5);
+        let mut want = vec![1, 1, 0, 1, MEDIUM_REMOVED, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0];
+        want.extend(4u64.to_be_bytes()); // the new image's last sector
+        want.push(5); // pong
         assert_eq!(out, want);
-        assert_eq!(out2, req(MEDIUM_CDROM, 4));
-        assert_eq!(msp.poll_event(), None);
+
+        // The KX II doesn't answer; the caller gives up and nothing more is sent.
+        assert!(msp.insert_pending());
+        msp.insert_timed_out();
+        assert_eq!(msp.poll_event(), Some(Event::InsertUnanswered));
+        assert_eq!(msp.poll_transmit(), None);
         assert!(msp.is_idle());
+
+        // A KVM that does answer.
+        assert!(msp.insert(cd(5)));
+        let (_, result) = run(&mut msp, &OK_V06);
+        result.unwrap();
+        assert!(msp.is_idle());
+        msp.insert(cd(5));
+        msp.receive(&[128, 0, 0, 0, 0, 0, 0, 9]).unwrap();
+        msp.poll_transmit();
+        assert_eq!(msp.poll_event(), Some(Event::InsertRefused("reason 0x9".into())));
     }
 
     #[test]
