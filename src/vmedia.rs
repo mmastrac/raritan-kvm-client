@@ -1,5 +1,12 @@
-//! Virtual media: serves a local disk image to the target as a USB CD-ROM or
+//! Virtual media: serves a disk image to the target as a USB CD-ROM or
 //! removable drive, using the KX II "MSP" protocol (vendor nn.pp.vmcore).
+//!
+//! A sans-IO state machine: feed it bytes with [`Msp::receive`], write each
+//! item from [`Msp::poll_transmit`], and answer its [`Event::Read`] and
+//! [`Event::Write`] requests from the image with [`Msp::read_done`] and
+//! [`Msp::write_done`]. It stops parsing while a request is outstanding, so
+//! the storage behind it can be slow or asynchronous. It never touches a
+//! file, a socket or a clock; see `crate::image` for a file-backed image.
 //!
 //! MSP runs on its own TLS connection to the console port (443):
 //!   C: `e-RIC MSP P` + 8 zero bytes        S: `e-RIC MSP 01.xx\n`
@@ -14,122 +21,83 @@
 //! The KVM emulates the drive itself: when the target ejects the disc the
 //! drive stays empty and nothing is sent to us. The client puts a disc back
 //! the way the vendor's VMCoreImpl does on a medium change: RequestConnection
-//! with medium type 255 ("removed"), then a normal RequestConnection.
+//! with medium type 255 ("removed"), then a normal RequestConnection (which
+//! the KX II doesn't acknowledge).
 //!
 //! Message layouts changed in 01.04 (bigger connection response/quit) and
 //! 01.06 (64-bit sector numbers); all three are handled.
 
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::mpsc::Receiver;
-use std::time::{Duration, Instant, SystemTime};
+use std::collections::VecDeque;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 /// Medium types in RequestConnection (vendor MspHandler.getMspMediumType).
 const MEDIUM_CDROM: u8 = 0;
 const MEDIUM_REMOVABLE: u8 = 2;
 const MEDIUM_REMOVED: u8 = 255;
 
+/// 01.04+ connection responses carry this reason on success.
+const REASON_OK_V04: u32 = 0x3202_0000;
+
 /// Requests from the UI to the virtual media session.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     /// Take the disc out of the virtual drive.
     Eject,
-    /// Reopen the image file and put it (back) in the drive.
+    /// Reopen the image and put it (back) in the drive.
     Insert,
 }
 
-/// 01.04+ connection responses carry this reason on success.
-const REASON_OK_V04: u32 = 0x3202_0000;
-
-pub struct Image {
-    file: File,
-    path: String,
-    medium: u8,
-    sector_size: u16,
-    sectors: u64,
-    read_only: bool,
-    writable: bool,
-    /// Size and mtime when opened, to notice the file being replaced.
-    stamp: (u64, Option<SystemTime>),
+/// The disc or drive as the KVM sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Medium {
+    /// A CD-ROM (ISO image) rather than a removable USB drive.
+    pub cdrom: bool,
+    pub sector_size: u16,
+    pub sectors: u64,
+    pub read_only: bool,
 }
 
-impl Image {
-    /// An ISO image as a CD-ROM (2048-byte sectors), or a raw disk image as a
-    /// removable USB drive (512-byte sectors), like the vendor's RedirectedImage.
-    pub fn open(path: &str, cdrom: bool, writable: bool) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(writable && !cdrom)
-            .open(path)
-            .with_context(|| format!("opening {path}"))?;
-        let meta = file.metadata()?;
-        let len = meta.len();
-        let sector_size: u16 = if cdrom { 2048 } else { 512 };
-        let sectors = len / sector_size as u64;
-        if sectors == 0 {
-            bail!("{path} is smaller than one {sector_size}-byte sector");
-        }
-        if len % sector_size as u64 != 0 {
-            eprintln!("warning: {path} is not a whole number of {sector_size}-byte sectors; the tail is ignored");
-        }
-        Ok(Image {
-            file,
-            path: path.to_string(),
-            medium: if cdrom { MEDIUM_CDROM } else { MEDIUM_REMOVABLE },
-            sector_size,
-            sectors,
-            read_only: cdrom || !writable,
-            writable,
-            stamp: (len, meta.modified().ok()),
-        })
-    }
-
-    /// Reopens the file, picking up a new size or contents.
-    fn reopen(&mut self) -> Result<()> {
-        *self = Image::open(&self.path, self.medium == MEDIUM_CDROM, self.writable)?;
-        Ok(())
-    }
-
-    /// True if the file on disk has changed since it was opened.
-    fn changed_on_disk(&self) -> bool {
-        match std::fs::metadata(&self.path) {
-            Ok(m) => (m.len(), m.modified().ok()) != self.stamp,
-            Err(_) => false,
+impl Medium {
+    fn kind(&self) -> u8 {
+        if self.cdrom {
+            MEDIUM_CDROM
+        } else {
+            MEDIUM_REMOVABLE
         }
     }
 
-    fn read_sectors(&mut self, start: u64, count: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
-        let ss = self.sector_size as u64;
-        buf.clear();
-        buf.resize((count * ss) as usize, 0);
-        // Reads past the end come back as zeros rather than failing.
-        let avail = self.sectors.saturating_sub(start).min(count);
-        if avail > 0 {
-            self.file.seek(SeekFrom::Start(start * ss))?;
-            self.file.read_exact(&mut buf[..(avail * ss) as usize])?;
-        }
-        Ok(())
-    }
-
-    fn write_sectors(&mut self, start: u64, data: &[u8]) -> std::io::Result<()> {
-        if start + (data.len() as u64).div_ceil(self.sector_size as u64) > self.sectors {
-            return Err(std::io::Error::other("write past the end of the image"));
-        }
-        self.file.seek(SeekFrom::Start(start * self.sector_size as u64))?;
-        self.file.write_all(data)
+    pub fn describe(&self) -> String {
+        format!(
+            "{} ({} x {} bytes, {})",
+            if self.cdrom { "CD-ROM" } else { "removable drive" },
+            self.sectors,
+            self.sector_size,
+            if self.read_only { "read-only" } else { "read-write" },
+        )
     }
 }
 
-/// Which mass-storage interface to mount on, from the console's
-/// VirtualMediaConfig message (168): one byte per interface; bit 0 means it
-/// offers the drive type the vendor's image panel uses (RFBView.getVMConfigInfo).
-pub fn pick_interface(config: &[u8]) -> Option<u8> {
-    config.iter().position(|b| b & 1 != 0).map(|i| i as u8)
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The KVM's protocol version.
+    Version(Version),
+    /// The image is mounted; the target can see it.
+    Mounted,
+    /// The target reads `count` sectors from `start`: answer with
+    /// [`Msp::read_done`] before anything else is parsed.
+    Read { start: u64, count: u16 },
+    /// The target writes whole sectors from `start`: answer with
+    /// [`Msp::write_done`].
+    Write { start: u64, data: Vec<u8> },
+    /// A medium change started with [`Msp::eject`] / [`Msp::insert`] finished.
+    Ejected,
+    Inserted,
+    /// The KVM refused a medium change; the drive is as it was.
+    ChangeRefused(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
     pub major: u8,
     pub minor: u8,
@@ -144,11 +112,263 @@ impl Version {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Banner,
+    Login,
+    Mount,
+    Mounted,
+}
+
+/// A medium change waiting for the KVM to acknowledge the removal.
+enum Change {
+    Eject,
+    Insert(Medium),
+}
+
+/// What the storage owes the KVM before parsing resumes.
+#[derive(Clone, Copy)]
+enum Waiting {
+    Read { count: u16 },
+    Write,
+}
+
+pub struct Msp {
+    state: State,
+    version: Version,
+    token: String,
+    ms_index: u8,
+    rfb_session_id: u32,
+    medium: Medium,
+    rx: Vec<u8>,
+    tx: VecDeque<Vec<u8>>,
+    events: VecDeque<Event>,
+    change: Option<Change>,
+    waiting: Option<Waiting>,
+}
+
 pub const HELLO: &[u8; 19] = b"e-RIC MSP P\0\0\0\0\0\0\0\0";
 
+impl Msp {
+    /// A session that logs in with the console's session token and mounts
+    /// `medium` on mass-storage interface `ms_index` (see [`pick_interface`])
+    /// for the console session `rfb_session_id` (its ServerInit id).
+    pub fn new(token: &str, ms_index: u8, rfb_session_id: u32, medium: Medium) -> Self {
+        Msp {
+            state: State::Banner,
+            version: Version { major: 0, minor: 0 },
+            token: token.into(),
+            ms_index,
+            rfb_session_id,
+            medium,
+            rx: Vec::new(),
+            tx: VecDeque::from([HELLO.to_vec()]),
+            events: VecDeque::new(),
+            change: None,
+            waiting: None,
+        }
+    }
+
+    pub fn is_mounted(&self) -> bool {
+        self.state == State::Mounted
+    }
+
+    /// Mounted, and no medium change or storage request in progress.
+    pub fn is_idle(&self) -> bool {
+        self.is_mounted() && self.change.is_none() && self.waiting.is_none()
+    }
+
+    pub fn poll_transmit(&mut self) -> Option<Vec<u8>> {
+        self.tx.pop_front()
+    }
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    /// Takes the disc out of the drive. Returns false if not idle.
+    pub fn eject(&mut self) -> bool {
+        self.start_change(Change::Eject)
+    }
+
+    /// Replaces the disc (or puts it back) with `medium`. Returns false if
+    /// not idle. Reads after the change completes are for the new medium.
+    pub fn insert(&mut self, medium: Medium) -> bool {
+        self.start_change(Change::Insert(medium))
+    }
+
+    fn start_change(&mut self, c: Change) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+        self.tx.push_back(self.request(MEDIUM_REMOVED));
+        self.change = Some(c);
+        true
+    }
+
+    /// Answers the outstanding [`Event::Read`]: the sectors, or `None` if
+    /// reading them failed.
+    pub fn read_done(&mut self, data: Option<&[u8]>) -> Result<()> {
+        let Some(Waiting::Read { count }) = self.waiting.take() else {
+            bail!("virtual media: read_done without a read request");
+        };
+        let ss = self.medium.sector_size;
+        let reply = match data {
+            Some(d) if d.len() == count as usize * ss as usize => send_data(self.version, 0, count, ss, d),
+            _ => send_data(self.version, 2, 0, ss, &[]),
+        };
+        self.tx.push_back(reply);
+        self.parse()
+    }
+
+    /// Answers the outstanding [`Event::Write`].
+    pub fn write_done(&mut self, ok: bool) -> Result<()> {
+        let Some(Waiting::Write) = self.waiting.take() else {
+            bail!("virtual media: write_done without a write request");
+        };
+        self.tx.push_back(vec![130, ok as u8]);
+        self.parse()
+    }
+
+    /// Feeds bytes read from the connection.
+    pub fn receive(&mut self, data: &[u8]) -> Result<()> {
+        self.rx.extend_from_slice(data);
+        self.parse()
+    }
+
+    fn request(&self, medium: u8) -> Vec<u8> {
+        medium_request(self.version, &self.medium, medium, self.ms_index, self.rfb_session_id)
+    }
+
+    fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        (self.rx.len() >= n).then(|| self.rx.drain(..n).collect())
+    }
+
+    fn parse(&mut self) -> Result<()> {
+        while self.waiting.is_none() {
+            if self.state == State::Banner {
+                let Some(b) = self.take(16) else { return Ok(()) };
+                self.version = parse_banner(&b)?;
+                self.tx.push_back(b);
+                self.tx.push_back(auth_message(&self.token));
+                self.events.push_back(Event::Version(self.version));
+                self.state = State::Login;
+                continue;
+            }
+            let Some(&t) = self.rx.first() else { return Ok(()) };
+            let v = self.version;
+            // Each message's length, including the type byte.
+            let need = match t {
+                128 if v.v04() => 8,
+                128 => 3,
+                129 if v.v06() => 16,
+                129 => 8,
+                2 => {
+                    let hdr = if v.v06() { 16 } else { 12 };
+                    if self.rx.len() < hdr {
+                        return Ok(());
+                    }
+                    let count = u16::from_be_bytes([self.rx[2], self.rx[3]]) as usize;
+                    let size = u16::from_be_bytes([self.rx[4], self.rx[5]]) as usize;
+                    hdr + count * size
+                }
+                4 | 5 => 1,
+                3 if v.v04() => 8,
+                3 => 2,
+                t => bail!("virtual media: unknown message type {t}"),
+            };
+            let Some(m) = self.take(need) else { return Ok(()) };
+            self.on_message(&m)?;
+        }
+        Ok(())
+    }
+
+    fn on_message(&mut self, m: &[u8]) -> Result<()> {
+        let v = self.version;
+        match m[0] {
+            128 => {
+                let (ok, reason) = if v.v04() {
+                    let reason = u32::from_be_bytes([m[4], m[5], m[6], m[7]]);
+                    (m[1] != 0 && reason == REASON_OK_V04, reason)
+                } else {
+                    (m[1] != 0 && m[2] == 0, m[2] as u32)
+                };
+                let why = || format!("reason {reason:#x}{}", old_reason(v, reason));
+                match self.state {
+                    State::Login | State::Mount if !ok => {
+                        let what = if self.state == State::Login { "login" } else { "mount" };
+                        bail!("virtual media: KVM refused the {what} ({})", why());
+                    }
+                    State::Login => {
+                        self.tx.push_back(self.request(self.medium.kind()));
+                        self.state = State::Mount;
+                    }
+                    State::Mount => {
+                        self.state = State::Mounted;
+                        self.events.push_back(Event::Mounted);
+                    }
+                    // Reply to a medium change we started.
+                    _ => match self.change.take() {
+                        Some(_) if !ok => self.events.push_back(Event::ChangeRefused(why())),
+                        Some(Change::Eject) => self.events.push_back(Event::Ejected),
+                        Some(Change::Insert(medium)) => {
+                            self.medium = medium;
+                            // The KX II doesn't acknowledge the insert itself.
+                            self.tx.push_back(self.request(medium.kind()));
+                            self.events.push_back(Event::Inserted);
+                        }
+                        None if ok => {}
+                        None => self.events.push_back(Event::ChangeRefused(why())),
+                    },
+                }
+            }
+            129 => {
+                let count = u16::from_be_bytes([m[2], m[3]]);
+                let start = if v.v06() {
+                    u64::from_be_bytes(m[8..16].try_into().unwrap())
+                } else {
+                    u32::from_be_bytes([m[4], m[5], m[6], m[7]]) as u64
+                };
+                self.waiting = Some(Waiting::Read { count });
+                self.events.push_back(Event::Read { start, count });
+            }
+            2 => {
+                let (start, data) = if v.v06() {
+                    (u64::from_be_bytes(m[8..16].try_into().unwrap()), &m[16..])
+                } else {
+                    (u32::from_be_bytes([m[8], m[9], m[10], m[11]]) as u64, &m[12..])
+                };
+                if self.medium.read_only {
+                    self.tx.push_back(vec![130, 0]);
+                } else {
+                    self.waiting = Some(Waiting::Write);
+                    self.events.push_back(Event::Write { start, data: data.to_vec() });
+                }
+            }
+            // Ping and Pong are the type byte alone (MspPingMsgV01_02).
+            4 => self.tx.push_back(vec![5]),
+            5 => {}
+            3 => {
+                let reason = if v.v04() { u32::from_be_bytes([m[4], m[5], m[6], m[7]]) } else { m[1] as u32 };
+                bail!("virtual media: KVM ended the session (reason {reason:#x})");
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+/// Which mass-storage interface to mount on, from the console's
+/// VirtualMediaConfig message (168): one byte per interface; bit 0 means it
+/// offers the drive type the vendor's image panel uses (RFBView.getVMConfigInfo).
+pub fn pick_interface(config: &[u8]) -> Option<u8> {
+    config.iter().position(|b| b & 1 != 0).map(|i| i as u8)
+}
+
 /// Parses `e-RIC MSP 01.06\n`.
-pub fn parse_banner(b: &[u8; 16]) -> Result<Version> {
-    let ok = b.starts_with(b"e-RIC MSP ")
+pub fn parse_banner(b: &[u8]) -> Result<Version> {
+    let ok = b.len() == 16
+        && b.starts_with(b"e-RIC MSP ")
         && b[10..12].iter().all(u8::is_ascii_digit)
         && b[12] == b'.'
         && b[13..15].iter().all(u8::is_ascii_digit)
@@ -167,15 +387,16 @@ pub fn auth_message(token: &str) -> Vec<u8> {
     m
 }
 
-pub fn connection_request(v: Version, img: &Image, ms_index: u8, rfb_session_id: u32) -> Vec<u8> {
-    medium_request(v, img, img.medium, ms_index, rfb_session_id)
+/// RequestConnection mounting `medium`.
+pub fn connection_request(v: Version, medium: &Medium, ms_index: u8, rfb_session_id: u32) -> Vec<u8> {
+    medium_request(v, medium, medium.kind(), ms_index, rfb_session_id)
 }
 
 /// RequestConnection with an explicit medium type (255 = medium removed).
-fn medium_request(v: Version, img: &Image, medium: u8, ms_index: u8, rfb_session_id: u32) -> Vec<u8> {
-    let mut m = vec![1, ms_index, 0, img.read_only as u8, medium, 0];
-    m.extend_from_slice(&img.sector_size.to_be_bytes());
-    let last = img.sectors - 1;
+fn medium_request(v: Version, md: &Medium, kind: u8, ms_index: u8, rfb_session_id: u32) -> Vec<u8> {
+    let mut m = vec![1, ms_index, 0, md.read_only as u8, kind, 0];
+    m.extend_from_slice(&md.sector_size.to_be_bytes());
+    let last = md.sectors - 1;
     if v.v06() {
         m.extend_from_slice(&rfb_session_id.to_be_bytes());
         m.extend_from_slice(&0u32.to_be_bytes());
@@ -204,199 +425,6 @@ pub fn send_data(v: Version, status: u8, count: u16, sector_size: u16, data: &[u
     m
 }
 
-fn read_exact<S: Read + ?Sized>(s: &mut S, buf: &mut [u8], deadline: Option<Instant>) -> Result<()> {
-    let mut got = 0;
-    while got < buf.len() {
-        if deadline.is_some_and(|d| Instant::now() > d) {
-            bail!("virtual media: timed out waiting for the KVM");
-        }
-        match s.read(&mut buf[got..]) {
-            Ok(0) => bail!("virtual media: connection closed by KVM"),
-            Ok(n) => got += n,
-            Err(e) if crate::net::is_timeout(&e) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
-}
-
-fn send<S: Write + ?Sized>(s: &mut S, m: &[u8]) -> Result<()> {
-    s.write_all(m)?;
-    s.flush()?;
-    Ok(())
-}
-
-/// Runs a virtual media session until the KVM ends it or the connection drops.
-pub fn serve<S: Read + Write + ?Sized>(
-    s: &mut S,
-    mut img: Image,
-    token: &str,
-    ms_index: u8,
-    rfb_session_id: u32,
-    commands: Receiver<Command>,
-) -> Result<()> {
-    let handshake = Some(Instant::now() + Duration::from_secs(15));
-    send(s, HELLO)?;
-    let mut banner = [0u8; 16];
-    read_exact(s, &mut banner, handshake)?;
-    let v = parse_banner(&banner)?;
-    send(s, &banner)?;
-    eprintln!("virtual media: MSP {:02}.{:02}", v.major, v.minor);
-    send(s, &auth_message(token))?;
-
-    let mut responses = 0;
-    let mut buf = Vec::new();
-    let mut reads = 0u64;
-    // Medium change in progress: a removal was sent; insert when it's acked.
-    let mut pending: Option<Command> = None;
-    let mut last_check = Instant::now();
-    loop {
-        // While mounted and idle, act on UI commands and on the image file
-        // being replaced.
-        if responses >= 2 && pending.is_none() {
-            let mut cmd = commands.try_recv().ok();
-            if cmd.is_none() && last_check.elapsed() > Duration::from_secs(1) {
-                last_check = Instant::now();
-                if img.changed_on_disk() {
-                    eprintln!("virtual media: {} changed on disk, re-inserting", img.path);
-                    cmd = Some(Command::Insert);
-                }
-            }
-            if let Some(c) = cmd {
-                eprintln!("virtual media: {}", if c == Command::Eject { "ejecting" } else { "re-inserting" });
-                send(s, &medium_request(v, &img, MEDIUM_REMOVED, ms_index, rfb_session_id))?;
-                pending = Some(c);
-            }
-        }
-
-        let mut t = [0u8; 1];
-        if responses < 2 {
-            read_exact(s, &mut t, handshake)?;
-        } else {
-            match s.read(&mut t) {
-                Ok(0) => bail!("virtual media: connection closed by KVM"),
-                Ok(_) => {}
-                Err(e) if crate::net::is_timeout(&e) => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        match t[0] {
-            128 => {
-                let (ok, reason) = if v.v04() {
-                    let mut r = [0u8; 7];
-                    read_exact(s, &mut r, handshake)?;
-                    let reason = u32::from_be_bytes([r[3], r[4], r[5], r[6]]);
-                    (r[0] != 0 && reason == REASON_OK_V04, reason)
-                } else {
-                    let mut r = [0u8; 2];
-                    read_exact(s, &mut r, handshake)?;
-                    (r[0] != 0 && r[1] == 0, r[1] as u32)
-                };
-                responses += 1;
-                if responses > 2 {
-                    // Reply to a medium change we started.
-                    match pending.take() {
-                        Some(Command::Eject) if ok => eprintln!("virtual media: ejected"),
-                        Some(Command::Insert) if ok => {
-                            if let Err(e) = img.reopen() {
-                                eprintln!("virtual media: {e:#}; the drive stays empty");
-                                continue;
-                            }
-                            // The KX II doesn't acknowledge the insert itself.
-                            send(s, &connection_request(v, &img, ms_index, rfb_session_id))?;
-                            eprintln!("virtual media: re-inserted {} ({} sectors)", img.path, img.sectors);
-                        }
-                        None if ok => {}
-                        _ => eprintln!(
-                            "virtual media: KVM refused the medium change (reason {reason:#x}{})",
-                            old_reason(v, reason)
-                        ),
-                    }
-                    continue;
-                }
-                if !ok {
-                    let what = if responses == 1 { "login" } else { "mount" };
-                    bail!("virtual media: KVM refused the {what} (reason {reason:#x}{})", old_reason(v, reason));
-                }
-                if responses == 1 {
-                    send(s, &connection_request(v, &img, ms_index, rfb_session_id))?;
-                } else {
-                    eprintln!(
-                        "virtual media: {} mounted as {} ({} x {} bytes, {})",
-                        img.path,
-                        if img.medium == MEDIUM_CDROM { "CD-ROM" } else { "removable drive" },
-                        img.sectors,
-                        img.sector_size,
-                        if img.read_only { "read-only" } else { "read-write" },
-                    );
-                }
-            }
-            129 => {
-                let mut r = [0u8; 15];
-                let r = if v.v06() { &mut r[..] } else { &mut r[..7] };
-                read_exact(s, r, None)?;
-                let count = u16::from_be_bytes([r[1], r[2]]);
-                let start = if v.v06() {
-                    u64::from_be_bytes(r[7..15].try_into().unwrap())
-                } else {
-                    u32::from_be_bytes([r[3], r[4], r[5], r[6]]) as u64
-                };
-                let reply = match img.read_sectors(start, count as u64, &mut buf) {
-                    Ok(()) => send_data(v, 0, count, img.sector_size, &buf),
-                    Err(e) => {
-                        eprintln!("virtual media: reading {count} sectors at {start}: {e}");
-                        send_data(v, 2, 0, img.sector_size, &[])
-                    }
-                };
-                send(s, &reply)?;
-                reads += 1;
-                if reads == 1 {
-                    eprintln!("virtual media: target is reading the image");
-                }
-            }
-            2 => {
-                let mut r = [0u8; 15];
-                let r = if v.v06() { &mut r[..] } else { &mut r[..11] };
-                read_exact(s, r, None)?;
-                let count = u16::from_be_bytes([r[1], r[2]]) as usize;
-                let size = u16::from_be_bytes([r[3], r[4]]) as usize;
-                let start = if v.v06() {
-                    u64::from_be_bytes(r[7..15].try_into().unwrap())
-                } else {
-                    u32::from_be_bytes([r[7], r[8], r[9], r[10]]) as u64
-                };
-                buf.resize(count * size, 0);
-                read_exact(s, &mut buf, None)?;
-                let ok = !img.read_only
-                    && match img.write_sectors(start, &buf) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            eprintln!("virtual media: writing {count} sectors at {start}: {e}");
-                            false
-                        }
-                    };
-                send(s, &[130, ok as u8])?;
-            }
-            // Ping and Pong are the type byte alone (MspPingMsgV01_02).
-            4 => send(s, &[5])?,
-            5 => {}
-            3 => {
-                let reason = if v.v04() {
-                    let mut r = [0u8; 7];
-                    read_exact(s, &mut r, None)?;
-                    u32::from_be_bytes([r[3], r[4], r[5], r[6]])
-                } else {
-                    let mut r = [0u8; 1];
-                    read_exact(s, &mut r, None)?;
-                    r[0] as u32
-                };
-                bail!("virtual media: KVM ended the session (reason {reason:#x})");
-            }
-            t => bail!("virtual media: unknown message type {t}"),
-        }
-    }
-}
-
 /// Pre-01.04 reason codes (vendor MspHandler.getOldErrorReason).
 fn old_reason(v: Version, r: u32) -> &'static str {
     if v.v04() {
@@ -417,17 +445,37 @@ fn old_reason(v: Version, r: u32) -> &'static str {
 mod tests {
     use super::*;
 
-    fn image(sectors: u64, cdrom: bool) -> (Image, std::path::PathBuf) {
-        let ss = if cdrom { 2048 } else { 512 };
-        let path = std::env::temp_dir().join(format!("vm-test-{}-{sectors}-{cdrom}.img", std::process::id()));
-        let data: Vec<u8> = (0..sectors * ss).map(|i| (i / ss) as u8).collect();
-        std::fs::write(&path, data).unwrap();
-        (Image::open(path.to_str().unwrap(), cdrom, false).unwrap(), path)
+    const V2: Version = Version { major: 1, minor: 2 };
+    const V4: Version = Version { major: 1, minor: 4 };
+    const V6: Version = Version { major: 1, minor: 6 };
+    const OK_V06: [u8; 8] = [128, 1, 0, 0, 0x32, 2, 0, 0];
+
+    fn cd(sectors: u64) -> Medium {
+        Medium { cdrom: true, sector_size: 2048, sectors, read_only: true }
+    }
+
+    /// Runs a scripted KVM against the machine, serving reads from an image
+    /// where every byte of sector n is n. Returns what the client sent.
+    fn run(msp: &mut Msp, kvm: &[u8]) -> (Vec<u8>, Result<()>) {
+        let mut out = Vec::new();
+        let mut result = msp.receive(kvm);
+        loop {
+            while let Some(m) = msp.poll_transmit() {
+                out.extend(m);
+            }
+            let Some(ev) = msp.poll_event() else { break };
+            if let Event::Read { start, count } = ev {
+                let ss = msp.medium.sector_size as u64;
+                let data: Vec<u8> = (start * ss..(start + count as u64) * ss).map(|i| (i / ss) as u8).collect();
+                result = msp.read_done(Some(&data));
+            }
+        }
+        (out, result)
     }
 
     #[test]
     fn banner() {
-        assert_eq!(parse_banner(b"e-RIC MSP 01.06\n").unwrap(), Version { major: 1, minor: 6 });
+        assert_eq!(parse_banner(b"e-RIC MSP 01.06\n").unwrap(), V6);
         assert!(parse_banner(b"e-RIC RFB 01.29\n").is_err());
     }
 
@@ -441,54 +489,29 @@ mod tests {
 
     #[test]
     fn messages() {
-        let (img, path) = image(3, true);
+        let md = cd(3);
         assert_eq!(auth_message("\"s\":\"k\""), b"\x07\x08\"s\":\"k\"\0");
-        let v2 = Version { major: 1, minor: 2 };
-        let v4 = Version { major: 1, minor: 4 };
-        let v6 = Version { major: 1, minor: 6 };
-        assert_eq!(connection_request(v2, &img, 0, 23), [1, 0, 0, 1, 0, 0, 8, 0, 0, 0, 0, 2]);
-        assert_eq!(connection_request(v4, &img, 1, 23), [1, 1, 0, 1, 0, 0, 8, 0, 0, 0, 0, 2, 0, 0, 0, 23]);
+        assert_eq!(connection_request(V2, &md, 0, 23), [1, 0, 0, 1, 0, 0, 8, 0, 0, 0, 0, 2]);
+        assert_eq!(connection_request(V4, &md, 1, 23), [1, 1, 0, 1, 0, 0, 8, 0, 0, 0, 0, 2, 0, 0, 0, 23]);
         assert_eq!(
-            connection_request(v6, &img, 0, 23),
+            connection_request(V6, &md, 0, 23),
             [1, 0, 0, 1, 0, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
         );
-        assert_eq!(send_data(v2, 0, 1, 512, &[9]), [2, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 9]);
-        assert_eq!(send_data(v6, 0, 0, 512, &[]).len(), 16);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    /// A scripted KVM: what it sends, and what the client wrote.
-    struct Fake {
-        input: std::io::Cursor<Vec<u8>>,
-        output: Vec<u8>,
-    }
-    impl Read for Fake {
-        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            self.input.read(b)
-        }
-    }
-    impl Write for Fake {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.output.extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
+        assert_eq!(send_data(V2, 0, 1, 512, &[9]), [2, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 9]);
+        assert_eq!(send_data(V6, 0, 0, 512, &[]).len(), 16);
     }
 
     #[test]
     fn serves_a_read_v06() {
-        let (img, path) = image(4, true);
+        let mut msp = Msp::new("\"s\":\"k\"", 0, 23, cd(4));
         let mut kvm = b"e-RIC MSP 01.06\n".to_vec();
-        kvm.extend([128, 1, 0, 0, 0x32, 2, 0, 0]); // login ok
-        kvm.extend([128, 1, 0, 0, 0x32, 2, 0, 0]); // mount ok
+        kvm.extend(OK_V06); // login ok
+        kvm.extend(OK_V06); // mount ok
         kvm.extend([129, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]); // 2 sectors from 1
-        kvm.extend([4]); // ping
+        kvm.extend([4]); // ping: answered after the read, which blocks parsing
         kvm.extend([3, 0, 0, 0, 0, 0, 0, 1]); // quit
-        let mut f = Fake { input: std::io::Cursor::new(kvm), output: Vec::new() };
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let err = serve(&mut f, img, "\"s\":\"k\"", 0, 23, rx).unwrap_err();
+        let (out, result) = run(&mut msp, &kvm);
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("ended the session"), "{err}");
 
         let mut want = HELLO.to_vec();
@@ -499,51 +522,62 @@ mod tests {
         want.extend(std::iter::repeat_n(1u8, 2048));
         want.extend(std::iter::repeat_n(2u8, 2048));
         want.push(5);
-        assert_eq!(f.output, want);
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn split_input_and_writes() {
+        let rw = Medium { cdrom: false, sector_size: 512, sectors: 4, read_only: false };
+        let mut msp = Msp::new("t", 0, 23, rw);
+        let mut kvm = b"e-RIC MSP 01.04\n".to_vec();
+        kvm.extend(OK_V06);
+        kvm.extend(OK_V06);
+        kvm.extend([2, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 3]); // write 1 sector at 3
+        kvm.extend([7u8; 512]);
+        for b in &kvm {
+            msp.receive(&[*b]).unwrap();
+        }
+        let events: Vec<Event> = std::iter::from_fn(|| msp.poll_event()).collect();
+        assert_eq!(events[..2], [Event::Version(V4), Event::Mounted]);
+        assert_eq!(events[2], Event::Write { start: 3, data: vec![7; 512] });
+        msp.write_done(true).unwrap();
+        assert_eq!(std::iter::from_fn(|| msp.poll_transmit()).last(), Some(vec![130, 1]));
     }
 
     #[test]
     fn reinsert_sends_removal_then_insert() {
-        let (img, path) = image(2, true);
+        let mut msp = Msp::new("t", 1, 23, cd(2));
         let mut kvm = b"e-RIC MSP 01.06\n".to_vec();
-        let ok = [128, 1, 0, 0, 0x32, 2, 0, 0];
-        kvm.extend(ok); // login
-        kvm.extend(ok); // mount
-        kvm.extend(ok); // removal acked
-        kvm.extend([4]); // a ping while mounted must not stall the session
-        kvm.extend(ok); // insert acked
-        kvm.extend([3, 0, 0, 0, 0, 0, 0, 1]);
-        let mut f = Fake { input: std::io::Cursor::new(kvm), output: Vec::new() };
-        let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(Command::Insert).unwrap();
-        serve(&mut f, img, "t", 1, 23, rx).unwrap_err();
+        kvm.extend(OK_V06); // login
+        kvm.extend(OK_V06); // mount
+        run(&mut msp, &kvm).1.unwrap();
+        assert!(msp.is_idle());
+        assert!(msp.insert(cd(5)));
+        assert!(!msp.eject(), "one change at a time");
+        let (out, result) = run(&mut msp, &[4]); // a ping mid-change must not stall
+        result.unwrap();
+        let (out2, result) = run(&mut msp, &OK_V06); // removal acked
+        result.unwrap();
 
-        let req = |medium: u8| {
+        let req = |medium: u8, last: u64| {
             let mut m = vec![1, 1, 0, 1, medium, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0];
-            m.extend(1u64.to_be_bytes());
+            m.extend(last.to_be_bytes());
             m
         };
-        let mut want = HELLO.to_vec();
-        want.extend(b"e-RIC MSP 01.06\n");
-        want.extend(auth_message("t"));
-        want.extend(req(MEDIUM_CDROM));
-        want.extend(req(MEDIUM_REMOVED));
-        want.extend(req(MEDIUM_CDROM));
-        want.push(5); // pong
-        assert_eq!(f.output, want);
-        std::fs::remove_file(path).unwrap();
+        let mut want = req(MEDIUM_REMOVED, 1);
+        want.push(5);
+        assert_eq!(out, want);
+        assert_eq!(out2, req(MEDIUM_CDROM, 4));
+        assert_eq!(msp.poll_event(), None);
+        assert!(msp.is_idle());
     }
 
     #[test]
     fn refused_mount_reports_reason() {
-        let (img, path) = image(1, false);
+        let mut msp = Msp::new("t", 0, 23, cd(1));
         let mut kvm = b"e-RIC MSP 01.02\n".to_vec();
         kvm.extend([128, 1, 0, 128, 0, 3]);
-        let mut f = Fake { input: std::io::Cursor::new(kvm), output: Vec::new() };
-        let (_tx, rx) = std::sync::mpsc::channel();
-        let err = serve(&mut f, img, "t", 0, 23, rx).unwrap_err().to_string();
+        let err = run(&mut msp, &kvm).1.unwrap_err().to_string();
         assert!(err.contains("refused the mount") && err.contains("another virtual image"), "{err}");
-        std::fs::remove_file(path).unwrap();
     }
 }

@@ -1,4 +1,5 @@
-//! Network/replay thread: feeds the decoder and sends client messages.
+//! Native I/O: sockets, TLS, threads and timers around the sans-IO protocol
+//! state machines in `control`, `console` and `vmedia`.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -9,8 +10,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
+use crate::console::{self, Console};
+use crate::control::{self, Control, Transmit};
+use crate::image::Image;
 use crate::protocol::{self, Framebuffer};
-use crate::auth;
+use crate::vmedia::{self, Command, Msp};
 
 pub struct Connect {
     pub host: String,
@@ -29,7 +33,7 @@ pub struct Connect {
     pub debug: bool,
     /// Disk image to serve as virtual media once the console is up, and the
     /// channel the UI uses to eject / re-insert it.
-    pub media: Option<(crate::vmedia::Image, Receiver<crate::vmedia::Command>)>,
+    pub media: Option<(Image, Receiver<Command>)>,
 }
 
 pub enum Source {
@@ -113,54 +117,51 @@ fn start_tls(host: &str, port: u16, tcp: TcpStream) -> Result<Box<dyn Stream>> {
 fn connect(mut c: Connect, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake) -> Result<()> {
     let console_timeout = Duration::from_millis(10);
     if c.skip_handshake {
-        let mut console = open(&c.host, c.console_port, c.tls, console_timeout)?;
-        return session(&mut console, false, shared, keys, wake, None);
+        let mut s = open(&c.host, c.console_port, c.tls, console_timeout)?;
+        let con = Console::without_handshake(&shared.fb.lock().unwrap());
+        return run_console(&mut s, con, shared, keys, wake, None);
     }
 
-    let mut control = csc_connect(&c, "RDM", "ctl", usize::MAX)?;
-    let sess = auth::login(&mut control, &c.user, &c.password)?;
+    let (mut conn, mut ctl, sess, ports) = control_login(&c)?;
     eprintln!("logged in, session {}", sess.id);
-    let ports = auth::list_ports(&mut control)?;
-    let port = pick_port(&ports, c.target.as_deref())?;
+    let port = control::pick_port(&ports, c.target.as_deref())?;
     eprintln!("opening port {} ({})", port.name, port.id);
 
     // Keep the control session alive the way the vendor client does: it
     // re-reads the device list every ~45 s.
+    let (host, control_port, debug) = (c.host.clone(), c.control_port, c.debug);
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(45));
-        if auth::list_ports(&mut control).is_err() {
+        ctl.request_ports();
+        let mut ports = |e: &control::Event| matches!(e, control::Event::Ports(_));
+        if pump_control(&mut conn, &mut ctl, &host, control_port, debug, "", &mut ports).is_err() {
             eprintln!("control channel closed");
             return;
         }
     });
 
     // The console (vendor nn.pp RCCoreImpl / DeviceConnector) is a direct
-    // TLSv1 connection to the console port (443), no CSC preamble; the client
-    // speaks first with `e-RIC AUTH=` and authenticates with the session token.
-    let console = open(&c.host, c.console_port, c.tls, console_timeout)?;
-    let mut console: Box<dyn Stream> = if c.debug {
-        Box::new(Trace::new(console, "con", 4096, c.password.as_bytes().to_vec()))
-    } else {
-        console
-    };
-    console_handshake(&mut console, &sess.token(), &port.id, shared)?;
+    // TLSv1 connection to the console port (443), no CSC preamble.
+    let s = open(&c.host, c.console_port, c.tls, console_timeout)?;
+    let mut s = traced(s, c.debug, "con", 4096, &c.password);
+    let token = sess.token();
 
     // Virtual media needs the console's session id and the KVM's interface
     // list, both of which arrive on the console after the handshake.
     let on_vm: Option<OnVm> = c.media.take().map(|(img, commands)| {
         let (host, port, tls, debug) = (c.host.clone(), c.console_port, c.tls, c.debug);
-        let (token, redact) = (sess.token(), c.password.clone().into_bytes());
+        let (token, password) = (token.clone(), c.password.clone());
         Box::new(move |server_id: u32, config: &[u8]| {
-            let Some(index) = crate::vmedia::pick_interface(config) else {
+            let Some(index) = vmedia::pick_interface(config) else {
                 eprintln!("virtual media: this port has no usable virtual media interface ({config:02x?})");
                 return;
             };
             std::thread::spawn(move || {
                 let run = || -> Result<()> {
                     let s = open(&host, port, tls, Duration::from_millis(500))?;
-                    let mut s: Box<dyn Stream> =
-                        if debug { Box::new(Trace::new(s, "vm", 4096, redact)) } else { s };
-                    crate::vmedia::serve(&mut s, img, &token, index, server_id, commands)
+                    let mut s = traced(s, debug, "vm", 4096, &password);
+                    let msp = Msp::new(&token, index, server_id, img.medium);
+                    run_media(&mut s, img, msp, commands)
                 };
                 if let Err(e) = run() {
                     eprintln!("{e:#}");
@@ -168,39 +169,289 @@ fn connect(mut c: Connect, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake
             });
         }) as OnVm
     });
-    session(&mut console, true, shared, keys, wake, on_vm)
+    run_console(&mut s, Console::new(&token, &port.id), shared, keys, wake, on_vm)
 }
 
 /// Starts virtual media given the console's server id and VM config.
 type OnVm = Box<dyn FnOnce(u32, &[u8])>;
 
-/// Opens a port-5000 session the way the vendor client does (CSCConnect /
-/// TRConnection): the KVM greets in the clear (<CSC/>), the client acks it,
-/// the KVM sends <CSC_Info>, the client sends <CSC_Start_Session ProtocolID=..>
-/// and starts TLS on the same socket straight away.
-fn csc_connect(c: &Connect, protocol: &str, tag: &'static str, trace_limit: usize) -> Result<Box<dyn Stream>> {
-    let mut tcp = TcpStream::connect((c.host.as_str(), c.control_port))
+fn traced(s: Box<dyn Stream>, debug: bool, tag: &'static str, limit: usize, password: &str) -> Box<dyn Stream> {
+    if debug {
+        Box::new(Trace::new(s, tag, limit, password.as_bytes().to_vec()))
+    } else {
+        s
+    }
+}
+
+/// The control connection: plain TCP until the login switches it to TLS.
+enum Conn {
+    Plain(TcpStream),
+    Secure(Box<dyn Stream>),
+    Closed,
+}
+
+impl Conn {
+    fn stream(&mut self) -> Result<&mut dyn Stream> {
+        Ok(match self {
+            Conn::Plain(t) => t,
+            Conn::Secure(s) => s.as_mut(),
+            Conn::Closed => bail!("control connection closed"),
+        })
+    }
+}
+
+/// Logs in on the control port; returns the connection and machine for the
+/// keepalive, the session, and the KVM's ports.
+fn control_login(c: &Connect) -> Result<(Conn, Control, control::Session, Vec<control::KvmPort>)> {
+    let tcp = TcpStream::connect((c.host.as_str(), c.control_port))
         .with_context(|| format!("connecting to {}:{}", c.host, c.control_port))?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
+    let mut conn = Conn::Plain(tcp);
+    let mut ctl = Control::new(&c.user, &c.password);
+    let mut session = None;
+    loop {
+        let mut wanted = |e: &control::Event| matches!(e, control::Event::LoggedIn(_) | control::Event::Ports(_));
+        match pump_control(&mut conn, &mut ctl, &c.host, c.control_port, c.debug, &c.password, &mut wanted)? {
+            control::Event::LoggedIn(s) => session = Some(s),
+            control::Event::Ports(ports) => {
+                let s = session.context("port list before login")?;
+                return Ok((conn, ctl, s, ports));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 
-    let greeting = auth::read_frame(&mut tcp).with_context(|| format!("{protocol}: reading greeting"))?;
-    if c.debug {
-        eprintln!("{tag} <- (clear) {greeting}");
+/// Drives the control machine until it produces an event `wanted` accepts
+/// (other events are logged in debug mode).
+fn pump_control(
+    conn: &mut Conn,
+    ctl: &mut Control,
+    host: &str,
+    port: u16,
+    debug: bool,
+    password: &str,
+    wanted: &mut dyn FnMut(&control::Event) -> bool,
+) -> Result<control::Event> {
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        while let Some(t) = ctl.poll_transmit() {
+            match t {
+                Transmit::Data(d) => {
+                    if debug && matches!(conn, Conn::Plain(_)) {
+                        dump("ctl", "-> (clear)", &d, &[]);
+                    }
+                    let s = conn.stream()?;
+                    s.write_all(&d)?;
+                    s.flush()?;
+                }
+                Transmit::StartTls => {
+                    let Conn::Plain(tcp) = std::mem::replace(conn, Conn::Closed) else {
+                        bail!("TLS requested twice on the control connection");
+                    };
+                    let s = start_tls(host, port, tcp)?;
+                    *conn = Conn::Secure(traced(s, debug, "ctl", usize::MAX, password));
+                }
+            }
+        }
+        while let Some(e) = ctl.poll_event() {
+            if wanted(&e) {
+                return Ok(e);
+            }
+            if debug {
+                if let control::Event::Greeting(x) | control::Event::Info(x) = &e {
+                    eprintln!("ctl <- (clear) {x}");
+                }
+            }
+        }
+        let n = conn.stream()?.read(&mut buf).context("reading the control connection")?;
+        if n == 0 {
+            bail!("control connection closed by KVM");
+        }
+        ctl.receive(&buf[..n])?;
     }
-    auth::write_frame(&mut tcp, "<CSC_Ack/>")?;
-    let info = auth::read_frame(&mut tcp).with_context(|| format!("{protocol}: reading CSC_Info"))?;
-    if c.debug {
-        eprintln!("{tag} <- (clear) {info}");
+}
+
+fn run_console(
+    s: &mut Box<dyn Stream>,
+    mut con: Console,
+    shared: &Shared,
+    keys: Receiver<Vec<u8>>,
+    wake: &Wake,
+    mut on_vm: Option<OnVm>,
+) -> Result<()> {
+    let handshake_deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_ping = Instant::now();
+    let mut tmp = vec![0u8; 64 * 1024];
+    let redraw = || {
+        shared.dirty.store(true, Ordering::Release);
+        wake();
+    };
+    loop {
+        while let Ok(k) = keys.try_recv() {
+            con.send(k);
+        }
+        if last_ping.elapsed() > Duration::from_secs(5) {
+            con.ping();
+            last_ping = Instant::now();
+        }
+        // One write per message: the KX II reads each from its own TLS record.
+        while let Some(m) = con.poll_transmit() {
+            s.write_all(&m)?;
+            s.flush()?;
+        }
+        while let Some(e) = con.poll_event() {
+            match e {
+                console::Event::Banner(b) => eprintln!("console banner: {b:?}"),
+                console::Event::Running => {}
+                console::Event::Updated => redraw(),
+                console::Event::Resized(w, h) => {
+                    eprintln!("framebuffer is {w}x{h}");
+                    redraw();
+                }
+                console::Event::VirtualMedia { server_id, config } => {
+                    if let Some(start) = on_vm.take() {
+                        start(server_id, &config);
+                    }
+                }
+                console::Event::Ignored(t) => eprintln!("ignoring server message type {t} (logged once)"),
+                console::Event::UnsupportedEncoding(e) => {
+                    eprintln!("skipping rectangles with unsupported encoding {e:#x} (logged once)")
+                }
+                console::Event::BadRect(e) => eprintln!("bad rectangle: {e}"),
+                console::Event::Skipped { bytes, total } => {
+                    eprintln!("skipped {bytes} bytes after an unsized server message ({total} total)")
+                }
+            }
+        }
+        if !con.is_running() && Instant::now() > handshake_deadline {
+            bail!("timed out waiting for the console handshake");
+        }
+        match s.read(&mut tmp) {
+            Ok(0) => bail!("connection closed by KVM"),
+            Ok(n) => con.receive(&tmp[..n], &mut shared.fb.lock().unwrap())?,
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    auth::write_frame(&mut tcp, &auth::start_session(protocol))?;
-    if c.debug {
-        eprintln!("{tag} -> (clear) {}", auth::start_session(protocol));
+}
+
+/// Runs a virtual media session until the KVM ends it or the connection drops.
+fn run_media<S: Read + Write + ?Sized>(
+    s: &mut S,
+    mut img: Image,
+    mut msp: Msp,
+    commands: Receiver<Command>,
+) -> Result<()> {
+    let mount_deadline = Instant::now() + Duration::from_secs(15);
+    let mut last_check = Instant::now();
+    let mut reads = 0u64;
+    let mut buf = Vec::new();
+    let mut tmp = vec![0u8; 64 * 1024];
+    loop {
+        // While mounted and idle, act on UI commands and on the image file
+        // being replaced.
+        if msp.is_idle() {
+            let mut cmd = commands.try_recv().ok();
+            if cmd.is_none() && last_check.elapsed() > Duration::from_secs(1) {
+                last_check = Instant::now();
+                if img.changed_on_disk() {
+                    eprintln!("virtual media: {} changed on disk", img.path);
+                    cmd = Some(Command::Insert);
+                }
+            }
+            match cmd {
+                Some(Command::Eject) => {
+                    eprintln!("virtual media: ejecting");
+                    msp.eject();
+                }
+                Some(Command::Insert) => {
+                    eprintln!("virtual media: re-inserting");
+                    match img.reopen() {
+                        Ok(()) => {
+                            msp.insert(img.medium);
+                        }
+                        Err(e) => eprintln!("virtual media: {e:#}; the drive is unchanged"),
+                    }
+                }
+                None => {}
+            }
+        }
+        while let Some(e) = msp.poll_event() {
+            match e {
+                vmedia::Event::Version(v) => eprintln!("virtual media: MSP {:02}.{:02}", v.major, v.minor),
+                vmedia::Event::Mounted => {
+                    eprintln!("virtual media: {} mounted as {}", img.path, img.medium.describe())
+                }
+                vmedia::Event::Read { start, count } => {
+                    let r = img.read_sectors(start, count as u64, &mut buf);
+                    if let Err(e) = &r {
+                        eprintln!("virtual media: reading {count} sectors at {start}: {e}");
+                    }
+                    reads += 1;
+                    if reads == 1 {
+                        eprintln!("virtual media: target is reading the image");
+                    }
+                    msp.read_done(r.ok().map(|_| &buf[..]))?;
+                }
+                vmedia::Event::Write { start, data } => {
+                    let ok = match img.write_sectors(start, &data) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            eprintln!("virtual media: writing {} bytes at sector {start}: {e}", data.len());
+                            false
+                        }
+                    };
+                    msp.write_done(ok)?;
+                }
+                vmedia::Event::Ejected => eprintln!("virtual media: ejected"),
+                vmedia::Event::Inserted => {
+                    eprintln!("virtual media: re-inserted {} ({} sectors)", img.path, img.medium.sectors)
+                }
+                vmedia::Event::ChangeRefused(why) => {
+                    eprintln!("virtual media: KVM refused the medium change ({why})")
+                }
+            }
+        }
+        while let Some(m) = msp.poll_transmit() {
+            s.write_all(&m)?;
+            s.flush()?;
+        }
+        if !msp.is_mounted() && Instant::now() > mount_deadline {
+            bail!("virtual media: timed out waiting for the KVM");
+        }
+        match s.read(&mut tmp) {
+            Ok(0) => bail!("virtual media: connection closed by KVM"),
+            Ok(n) => msp.receive(&tmp[..n])?,
+            Err(e) if is_timeout(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-    let s = if c.tls { start_tls(&c.host, c.control_port, tcp)? } else { Box::new(tcp) as Box<dyn Stream> };
-    let s: Box<dyn Stream> =
-        if c.debug { Box::new(Trace::new(s, tag, trace_limit, c.password.as_bytes().to_vec())) } else { s };
-    Ok(s)
+}
+
+fn replay(path: &str, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake) -> Result<()> {
+    let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
+    let (used, seen) = {
+        let mut fb = shared.fb.lock().unwrap();
+        protocol::decode_messages(&data, &mut fb)?
+    };
+    eprintln!(
+        "replay: {} updates, {} pings, {} of {} bytes decoded",
+        seen.updates, seen.pings, used, data.len()
+    );
+    shared.dirty.store(true, Ordering::Release);
+    wake();
+    // No KVM to talk to: just show what would be sent.
+    for m in keys {
+        let hex: Vec<String> = m.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("send -> {}", hex.join(" "));
+    }
+    Ok(())
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }
 
 /// Debug wrapper: hex-dumps traffic (up to `limit` bytes each way), with the
@@ -266,197 +517,60 @@ impl<S: Write> Write for Trace<S> {
     }
 }
 
-fn pick_port(ports: &[auth::KvmPort], want: Option<&str>) -> Result<auth::KvmPort> {
-    let list = || ports.iter().map(|p| format!("  {} ({})", p.name, p.id)).collect::<Vec<_>>().join("\n");
-    match want {
-        Some(w) => ports
-            .iter()
-            .find(|p| p.id == w || p.name.eq_ignore_ascii_case(w))
-            .cloned()
-            .with_context(|| format!("no KVM port {w:?}; available:\n{}", list())),
-        None if ports.len() == 1 => Ok(ports[0].clone()),
-        None if ports.is_empty() => bail!("the KVM reported no KVM ports"),
-        None => bail!("several KVM ports; choose one with --target:\n{}", list()),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn read_exact_patient<S: Read + ?Sized>(s: &mut S, buf: &mut [u8], what: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut got = 0;
-    while got < buf.len() {
-        if Instant::now() > deadline {
-            bail!("timed out waiting for {what}");
-        }
-        match s.read(&mut buf[got..]) {
-            Ok(0) => bail!("connection closed waiting for {what}"),
-            Ok(n) => got += n,
-            Err(e) if is_timeout(&e) => {}
-            Err(e) => return Err(e.into()),
+    /// A scripted KVM that hands out one chunk per read.
+    struct Fake {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        output: Vec<u8>,
+    }
+    impl Read for Fake {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let Some(c) = self.chunks.pop_front() else { return Ok(0) };
+            b[..c.len()].copy_from_slice(&c);
+            Ok(c.len())
         }
     }
-    Ok(())
-}
-
-/// Console handshake, from the lab capture:
-///   C: `e-RIC AUTH=`
-///   S: `e-RIC RFB 01.29\n`
-///   C: the banner echoed back, then 0x20 (client type)
-///   S: 0x20 xx
-///   C: 0x21 session token
-///   S: 0x21 00 (accepted)
-///   C: setup (port selection, encodings, pixel format, update request)
-fn console_handshake<S: Read + Write + ?Sized>(s: &mut S, token: &str, port_id: &str, shared: &Shared) -> Result<()> {
-    s.write_all(protocol::CONSOLE_HELLO)?;
-    s.flush()?;
-    let mut banner = [0u8; 16];
-    read_exact_patient(s, &mut banner, "console banner")?;
-    if &banner[..9] != b"e-RIC RFB" {
-        bail!("unexpected console banner {:?}", String::from_utf8_lossy(&banner));
-    }
-    eprintln!("console banner: {:?}", String::from_utf8_lossy(&banner).trim_end());
-    s.write_all(&banner)?;
-    s.flush()?;
-    s.write_all(protocol::CONSOLE_CLIENT_TYPE)?;
-    s.flush()?;
-
-    let mut r = [0u8; 2];
-    read_exact_patient(s, &mut r, "client type reply")?;
-    if r[0] != 0x20 {
-        bail!("unexpected reply to client type: {:02x} {:02x}", r[0], r[1]);
-    }
-    s.write_all(&protocol::console_auth(token))?;
-    s.flush()?;
-    read_exact_patient(s, &mut r, "console auth reply")?;
-    if r != [0x21, 0] {
-        bail!("console rejected the session (reply {:02x} {:02x})", r[0], r[1]);
-    }
-
-    let (w, h) = {
-        let fb = shared.fb.lock().unwrap();
-        (fb.width as u16, fb.height as u16)
-    };
-    for m in protocol::console_setup_messages(token, port_id, w, h) {
-        s.write_all(&m)?;
-        s.flush()?;
-    }
-    s.flush()?;
-    Ok(())
-}
-
-fn session<S: Read + Write + ?Sized>(
-    s: &mut S,
-    setup_sent: bool,
-    shared: &Shared,
-    keys: Receiver<Vec<u8>>,
-    wake: &Wake,
-    mut on_vm: Option<OnVm>,
-) -> Result<()> {
-    let mut server_id = None;
-    let mut vm_config = None;
-    if !setup_sent {
-        let fb = shared.fb.lock().unwrap();
-        let req = protocol::update_request(false, 0, 0, fb.width as u16, fb.height as u16);
-        drop(fb);
-        s.write_all(&req)?;
-    }
-    let mut total_skipped = 0usize;
-    // Report each unhandled message type / rectangle encoding once.
-    let mut reported_types = std::collections::BTreeSet::new();
-    let mut reported_encodings = std::collections::BTreeSet::new();
-
-    let mut buf = Vec::with_capacity(1 << 20);
-    let mut tmp = vec![0u8; 64 * 1024];
-    let mut ping_serial = 0u32;
-    let mut last_ping = Instant::now();
-    loop {
-        // One write per message: the KX II reads each from its own TLS record.
-        while let Ok(k) = keys.try_recv() {
-            s.write_all(&k)?;
-            s.flush()?;
+    impl Write for Fake {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.output.extend_from_slice(b);
+            Ok(b.len())
         }
-        if last_ping.elapsed() > Duration::from_secs(5) {
-            ping_serial = ping_serial.wrapping_add(1);
-            s.write_all(&protocol::ping(ping_serial))?;
-            s.flush()?;
-            last_ping = Instant::now();
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
+    }
 
-        match s.read(&mut tmp) {
-            Ok(0) => bail!("connection closed by KVM"),
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) if is_timeout(&e) => continue,
-            Err(e) => return Err(e.into()),
-        }
+    #[test]
+    fn media_reinsert_reopens_the_image() {
+        let path = std::env::temp_dir().join(format!("vm-net-test-{}.iso", std::process::id()));
+        std::fs::write(&path, vec![0u8; 2 * 2048]).unwrap();
+        let img = Image::open(path.to_str().unwrap(), true, false).unwrap();
+        let msp = Msp::new("t", 0, 23, img.medium);
+        std::fs::write(&path, vec![0u8; 5 * 2048]).unwrap(); // replaced before the insert
 
-        let (used, seen) = {
-            let mut fb = shared.fb.lock().unwrap();
-            protocol::decode_messages(&buf, &mut fb)?
+        let ok = vec![128, 1, 0, 0, 0x32, 2, 0, 0];
+        let chunks = [b"e-RIC MSP 01.06\n".to_vec(), ok.clone(), ok.clone(), ok.clone(), vec![3, 0, 0, 0, 0, 0, 0, 1]];
+        let mut f = Fake { chunks: chunks.into(), output: Vec::new() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Command::Insert).unwrap();
+        let err = run_media(&mut f, img, msp, rx).unwrap_err();
+        assert!(err.to_string().contains("ended the session"), "{err}");
+
+        let req = |medium: u8, last: u64| {
+            let mut m = vec![1, 0, 0, 1, medium, 0, 8, 0, 0, 0, 0, 23, 0, 0, 0, 0];
+            m.extend(last.to_be_bytes());
+            m
         };
-        buf.drain(..used);
-        server_id = seen.server_id.or(server_id);
-        vm_config = seen.vm_config.or(vm_config);
-        if let (Some(id), Some(cfg)) = (server_id, vm_config.as_deref()) {
-            if let Some(start) = on_vm.take() {
-                start(id, cfg);
-            }
-        }
-        for serial in &seen.ping_requests {
-            s.write_all(&protocol::ping_reply(*serial))?;
-            s.flush()?;
-        }
-        if seen.skipped > 0 {
-            total_skipped += seen.skipped;
-            eprintln!("skipped {} bytes after an unsized server message ({total_skipped} total)", seen.skipped);
-        }
-        for t in &seen.ignored {
-            if reported_types.insert(*t) {
-                eprintln!("ignoring server message type {t} (logged once)");
-            }
-        }
-        for e in &seen.unsupported_rects {
-            if reported_encodings.insert(*e) {
-                eprintln!("skipping rectangles with unsupported encoding {e:#x} (logged once)");
-            }
-        }
-        for e in &seen.bad_rects {
-            eprintln!("bad rectangle: {e}");
-        }
-        if let Some((w, h)) = seen.resized {
-            eprintln!("framebuffer is {w}x{h}");
-            shared.dirty.store(true, Ordering::Release);
-            wake();
-        }
-        if seen.updates > 0 {
-            shared.dirty.store(true, Ordering::Release);
-            wake();
-            let fb = shared.fb.lock().unwrap();
-            let req = protocol::update_request(true, 0, 0, fb.width as u16, fb.height as u16);
-            drop(fb);
-            s.write_all(&req)?;
-        }
+        let mut want = vmedia::HELLO.to_vec();
+        want.extend(b"e-RIC MSP 01.06\n");
+        want.extend(vmedia::auth_message("t"));
+        want.extend(req(0, 1)); // mount
+        want.extend(req(255, 1)); // removal
+        want.extend(req(0, 4)); // insert, with the new size
+        assert_eq!(f.output, want);
+        std::fs::remove_file(path).unwrap();
     }
-}
-
-fn replay(path: &str, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake) -> Result<()> {
-    let data = std::fs::read(path).with_context(|| format!("reading {path}"))?;
-    let (used, seen) = {
-        let mut fb = shared.fb.lock().unwrap();
-        protocol::decode_messages(&data, &mut fb)?
-    };
-    eprintln!(
-        "replay: {} updates, {} pings, {} of {} bytes decoded",
-        seen.updates, seen.pings, used, data.len()
-    );
-    shared.dirty.store(true, Ordering::Release);
-    wake();
-    // No KVM to talk to: just show what would be sent.
-    for m in keys {
-        let hex: Vec<String> = m.iter().map(|b| format!("{b:02x}")).collect();
-        eprintln!("send -> {}", hex.join(" "));
-    }
-    Ok(())
-}
-
-pub(crate) fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
 }

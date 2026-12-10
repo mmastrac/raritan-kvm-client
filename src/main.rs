@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                 debug,
                 media: match media {
                     Some((path, cdrom)) => {
-                        Some((raritan_kvm_client::vmedia::Image::open(&path, cdrom, vm_write)?, vm_rx))
+                        Some((raritan_kvm_client::image::Image::open(&path, cdrom, vm_write)?, vm_rx))
                     }
                     None => None,
                 },
