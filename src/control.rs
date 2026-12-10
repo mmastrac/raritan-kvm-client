@@ -138,7 +138,7 @@ impl Control {
             }
             State::Auth => {
                 if xml.trim() != "<CSC_Pass/>" {
-                    bail!("login rejected: {xml}");
+                    return Err(Fatal(format!("login rejected: {xml}")).into());
                 }
                 self.send_frame("<Session><GetSessionID/></Session>");
                 self.state = State::SessionId;
@@ -233,6 +233,18 @@ pub fn parse_ports(xml: &str) -> Vec<KvmPort> {
 }
 
 /// Picks the KVM port to open, by id or name; optional when there's only one.
+/// An error reconnecting won't fix (wrong password, unknown port).
+#[derive(Debug)]
+pub struct Fatal(pub String);
+
+impl std::fmt::Display for Fatal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Fatal {}
+
 pub fn pick_port(ports: &[KvmPort], want: Option<&str>) -> Result<KvmPort> {
     let list = || ports.iter().map(|p| format!("  {} ({})", p.name, p.id)).collect::<Vec<_>>().join("\n");
     match want {

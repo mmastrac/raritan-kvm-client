@@ -39,6 +39,8 @@ options:
 #[derive(Debug)]
 enum UserEvent {
     Redraw,
+    /// Connection state for the title bar.
+    Status(String),
     NetDone(String),
 }
 
@@ -127,12 +129,16 @@ fn main() -> Result<()> {
     {
         let shared = shared.clone();
         let wake_proxy = proxy.clone();
+        let status_proxy = proxy.clone();
         let done_proxy = proxy.clone();
         std::thread::spawn(move || {
             let wake = Box::new(move || {
                 let _ = wake_proxy.send_event(UserEvent::Redraw);
             });
-            let msg = match net::run(source, shared, key_rx, wake) {
+            let status = Box::new(move |s: String| {
+                let _ = status_proxy.send_event(UserEvent::Status(s));
+            });
+            let msg = match net::run(source, shared, key_rx, wake, status) {
                 Ok(()) => "session ended".to_string(),
                 Err(e) => format!("{e:#}"),
             };
@@ -231,6 +237,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Redraw => {
                 if let Some(g) = &self.gfx {
                     g.window.request_redraw();
+                }
+            }
+            UserEvent::Status(msg) => {
+                if let Some(g) = &self.gfx {
+                    g.window.set_title(&format!("Raritan KX II — {msg}"));
                 }
             }
             UserEvent::NetDone(msg) => {

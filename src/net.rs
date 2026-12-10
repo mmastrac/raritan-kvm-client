@@ -2,13 +2,13 @@
 //! state machines in `control`, `console` and `vmedia`.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 use crate::console::{self, Console};
 use crate::control::{self, Control, Transmit};
@@ -54,11 +54,75 @@ impl Shared {
 }
 
 pub type Wake = Box<dyn Fn() + Send>;
+/// Short connection status for the UI ("pi-c", "reconnecting in 4 s ...").
+pub type Status = Box<dyn Fn(String) + Send>;
 
-pub fn run(source: Source, shared: Arc<Shared>, keys: Receiver<Vec<u8>>, wake: Wake) -> Result<()> {
+/// Runs until the source is exhausted (replay) or a connection fails in a way
+/// retrying can't fix (bad login, unknown port); other failures reconnect.
+pub fn run(source: Source, shared: Arc<Shared>, keys: Receiver<Vec<u8>>, wake: Wake, status: Status) -> Result<()> {
     match source {
         Source::Replay { path } => replay(&path, &shared, keys, &wake),
-        Source::Connect(c) => connect(c, &shared, keys, &wake),
+        Source::Connect(c) => connect_loop(c, &shared, &keys, &wake, &status),
+    }
+}
+
+/// Reconnect delays: 1, 2, 4 ... 30 s, back to 1 s after a session that
+/// stayed up for a while.
+struct Backoff(Duration);
+
+impl Backoff {
+    const FIRST: Duration = Duration::from_secs(1);
+    const MAX: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self(Self::FIRST)
+    }
+
+    fn next(&mut self) -> Duration {
+        let d = self.0;
+        self.0 = (d * 2).min(Self::MAX);
+        d
+    }
+
+    fn reset(&mut self) {
+        self.0 = Self::FIRST;
+    }
+}
+
+/// A session that stays up this long resets the backoff.
+const STABLE: Duration = Duration::from_secs(30);
+/// No bytes at all from the console for this long (we ping every 5 s and the
+/// KVM answers) means the KVM is gone even if TCP hasn't noticed.
+const SILENCE: Duration = Duration::from_secs(20);
+
+fn connect_loop(mut c: Connect, shared: &Shared, keys: &Receiver<Vec<u8>>, wake: &Wake, status: &Status) -> Result<()> {
+    let media: Option<MediaSlot> = c
+        .media
+        .take()
+        .map(|(img, commands)| Arc::new(Mutex::new(Some(MediaState { img, commands, ejected: false }))));
+    let mut backoff = Backoff::new();
+    loop {
+        // Don't replay input typed while disconnected into the new session.
+        while keys.try_recv().is_ok() {}
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let mut running = false;
+        let r = session(&c, shared, keys, wake, status, media.as_ref(), &stop, &mut running);
+        // Stops the control keepalive and virtual media of this session.
+        stop.store(true, Ordering::Release);
+        let e = r.err().unwrap_or_else(|| anyhow!("session ended"));
+        if e.chain().any(|x| x.is::<control::Fatal>()) {
+            return Err(e);
+        }
+        if running && started.elapsed() > STABLE {
+            backoff.reset();
+        }
+        let delay = backoff.next();
+        let msg = format!("{e:#}; reconnecting in {} s", delay.as_secs());
+        eprintln!("connection: {msg}");
+        status(msg);
+        std::thread::sleep(delay);
+        status("reconnecting".into());
     }
 }
 
@@ -87,8 +151,24 @@ fn tls_connector() -> Result<openssl::ssl::SslConnector> {
     Ok(b.build())
 }
 
+/// TCP connect with a timeout, so a KVM that's powered off fails in seconds
+/// rather than after the OS's ~75 s.
+fn tcp_connect(host: &str, port: u16) -> Result<TcpStream> {
+    let go = || -> std::io::Result<TcpStream> {
+        let mut last = None;
+        for addr in (host, port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(10)) {
+                Ok(s) => return Ok(s),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::new(ErrorKind::NotFound, "no addresses")))
+    };
+    go().with_context(|| format!("connecting to {host}:{port}"))
+}
+
 fn open(host: &str, port: u16, tls: bool, timeout: Duration) -> Result<Box<dyn Stream>> {
-    let tcp = TcpStream::connect((host, port)).with_context(|| format!("connecting to {host}:{port}"))?;
+    let tcp = tcp_connect(host, port)?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(timeout))?;
     if !tls {
@@ -114,28 +194,46 @@ fn start_tls(host: &str, port: u16, tcp: TcpStream) -> Result<Box<dyn Stream>> {
     }
 }
 
-fn connect(mut c: Connect, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake) -> Result<()> {
+/// One login + console session; returns when it fails. `running` is set once
+/// the console handshake completes.
+#[allow(clippy::too_many_arguments)]
+fn session(
+    c: &Connect,
+    shared: &Shared,
+    keys: &Receiver<Vec<u8>>,
+    wake: &Wake,
+    status: &Status,
+    media: Option<&MediaSlot>,
+    stop: &Arc<AtomicBool>,
+    running: &mut bool,
+) -> Result<()> {
     let console_timeout = Duration::from_millis(10);
     if c.skip_handshake {
         let mut s = open(&c.host, c.console_port, c.tls, console_timeout)?;
         let con = Console::without_handshake(&shared.fb.lock().unwrap());
-        return run_console(&mut s, con, shared, keys, wake, None);
+        return run_console(&mut s, con, shared, keys, wake, status, &c.host, None, running);
     }
 
-    let (mut conn, mut ctl, sess, ports) = control_login(&c)?;
+    let (mut conn, mut ctl, sess, ports) = control_login(c)?;
     eprintln!("logged in, session {}", sess.id);
-    let port = control::pick_port(&ports, c.target.as_deref())?;
+    let port =
+        control::pick_port(&ports, c.target.as_deref()).map_err(|e| anyhow::Error::new(control::Fatal(format!("{e:#}"))))?;
     eprintln!("opening port {} ({})", port.name, port.id);
 
     // Keep the control session alive the way the vendor client does: it
     // re-reads the device list every ~45 s.
     let (host, control_port, debug) = (c.host.clone(), c.control_port, c.debug);
+    let keepalive_stop = stop.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(45));
+        if !sleep_unless(&keepalive_stop, Duration::from_secs(45)) {
+            return;
+        }
         ctl.request_ports();
         let mut ports = |e: &control::Event| matches!(e, control::Event::Ports(_));
         if pump_control(&mut conn, &mut ctl, &host, control_port, debug, "", &mut ports).is_err() {
-            eprintln!("control channel closed");
+            if !keepalive_stop.load(Ordering::Acquire) {
+                eprintln!("control channel closed");
+            }
             return;
         }
     });
@@ -148,9 +246,10 @@ fn connect(mut c: Connect, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake
 
     // Virtual media needs the console's session id and the KVM's interface
     // list, both of which arrive on the console after the handshake.
-    let on_vm: Option<OnVm> = c.media.take().map(|(img, commands)| {
+    let on_vm: Option<OnVm> = media.map(|slot| {
         let (host, port, tls, debug) = (c.host.clone(), c.console_port, c.tls, c.debug);
         let (token, password) = (token.clone(), c.password.clone());
+        let (slot, stop) = (slot.clone(), stop.clone());
         Box::new(move |server_id: u32, config: &[u8]| {
             let Some(index) = vmedia::pick_interface(config) else {
                 eprintln!("virtual media: this port has no usable virtual media interface ({config:02x?})");
@@ -162,13 +261,74 @@ fn connect(mut c: Connect, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake
                     Ok(traced(s, debug, "vm", 4096, &password))
                 };
                 let new_msp = |img: &Image| Msp::new(&token, index, server_id, img.medium);
-                if let Err(e) = serve_media(connect, new_msp, img, commands) {
-                    eprintln!("{e:#}");
-                }
+                media_thread(&slot, &stop, connect, new_msp);
             });
         }) as OnVm
     });
-    run_console(&mut s, Console::new(&token, &port.id), shared, keys, wake, on_vm)
+    let con = Console::new(&token, &port.id);
+    run_console(&mut s, con, shared, keys, wake, status, &port.name, on_vm, running)
+}
+
+/// Sleeps for `d` in short steps; false if `stop` was set meanwhile.
+fn sleep_unless(stop: &AtomicBool, d: Duration) -> bool {
+    let end = Instant::now() + d;
+    while Instant::now() < end {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100).min(end - Instant::now()));
+    }
+    !stop.load(Ordering::Acquire)
+}
+
+/// The image, the UI's eject/insert commands and whether the user ejected:
+/// these outlive a console session so a reconnect picks them up.
+struct MediaState {
+    img: Image,
+    commands: Receiver<Command>,
+    ejected: bool,
+}
+
+/// Held by whichever session's media thread is running (`None` meanwhile).
+type MediaSlot = Arc<Mutex<Option<MediaState>>>;
+
+/// Serves virtual media for one console session, reconnecting MSP with a
+/// backoff if it drops, until `stop`; then hands the state back.
+fn media_thread<S: Read + Write + ?Sized>(
+    slot: &MediaSlot,
+    stop: &AtomicBool,
+    mut connect: impl FnMut() -> Result<Box<S>>,
+    new_msp: impl Fn(&Image) -> Msp,
+) {
+    // The previous session's thread notices its stop within half a second.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut st = loop {
+        if let Some(st) = slot.lock().unwrap().take() {
+            break st;
+        }
+        if Instant::now() > deadline || !sleep_unless(stop, Duration::from_millis(50)) {
+            eprintln!("virtual media: the previous session didn't let go of the image");
+            return;
+        }
+    };
+    let mut backoff = Backoff::new();
+    loop {
+        let started = Instant::now();
+        let r = serve_media(&mut connect, &new_msp, &mut st, stop);
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Err(e) = r else { break }; // the UI went away
+        if started.elapsed() > STABLE {
+            backoff.reset();
+        }
+        let delay = backoff.next();
+        eprintln!("{e:#}; reconnecting virtual media in {} s", delay.as_secs());
+        if !sleep_unless(stop, delay) {
+            break;
+        }
+    }
+    *slot.lock().unwrap() = Some(st);
 }
 
 /// Starts virtual media given the console's server id and VM config.
@@ -202,8 +362,7 @@ impl Conn {
 /// Logs in on the control port; returns the connection and machine for the
 /// keepalive, the session, and the KVM's ports.
 fn control_login(c: &Connect) -> Result<(Conn, Control, control::Session, Vec<control::KvmPort>)> {
-    let tcp = TcpStream::connect((c.host.as_str(), c.control_port))
-        .with_context(|| format!("connecting to {}:{}", c.host, c.control_port))?;
+    let tcp = tcp_connect(&c.host, c.control_port)?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
     let mut conn = Conn::Plain(tcp);
@@ -272,16 +431,21 @@ fn pump_control(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_console(
     s: &mut Box<dyn Stream>,
     mut con: Console,
     shared: &Shared,
-    keys: Receiver<Vec<u8>>,
+    keys: &Receiver<Vec<u8>>,
     wake: &Wake,
+    status: &Status,
+    label: &str,
     mut on_vm: Option<OnVm>,
+    running: &mut bool,
 ) -> Result<()> {
     let handshake_deadline = Instant::now() + Duration::from_secs(15);
     let mut last_ping = Instant::now();
+    let mut last_heard = Instant::now();
     let mut tmp = vec![0u8; 64 * 1024];
     let redraw = || {
         shared.dirty.store(true, Ordering::Release);
@@ -303,7 +467,10 @@ fn run_console(
         while let Some(e) = con.poll_event() {
             match e {
                 console::Event::Banner(b) => eprintln!("console banner: {b:?}"),
-                console::Event::Running => {}
+                console::Event::Running => {
+                    *running = true;
+                    status(label.to_string());
+                }
                 console::Event::Updated => redraw(),
                 console::Event::Resized(w, h) => {
                     eprintln!("framebuffer is {w}x{h}");
@@ -327,9 +494,15 @@ fn run_console(
         if !con.is_running() && Instant::now() > handshake_deadline {
             bail!("timed out waiting for the console handshake");
         }
+        if con.is_running() && last_heard.elapsed() > SILENCE {
+            bail!("the KVM stopped responding");
+        }
         match s.read(&mut tmp) {
             Ok(0) => bail!("connection closed by KVM"),
-            Ok(n) => con.receive(&tmp[..n], &mut shared.fb.lock().unwrap())?,
+            Ok(n) => {
+                last_heard = Instant::now();
+                con.receive(&tmp[..n], &mut shared.fb.lock().unwrap())?
+            }
             Err(e) if is_timeout(&e) => {}
             Err(e) => return Err(e.into()),
         }
@@ -338,41 +511,59 @@ fn run_console(
 
 /// Serves virtual media, one MSP connection at a time: ejecting closes the
 /// connection (the drive disappears from the target), inserting after that
-/// opens a new one.
+/// opens a new one. Returns Ok when `stop` is set or the UI goes away, Err
+/// when the connection fails.
 fn serve_media<S: Read + Write + ?Sized>(
     mut connect: impl FnMut() -> Result<Box<S>>,
     new_msp: impl Fn(&Image) -> Msp,
-    mut img: Image,
-    commands: Receiver<Command>,
+    st: &mut MediaState,
+    stop: &AtomicBool,
 ) -> Result<()> {
     loop {
-        let mut s = connect()?;
-        let msp = new_msp(&img);
-        run_media(&mut *s, &mut img, msp, &commands)?;
-        drop(s);
-        eprintln!("virtual media: ejected; the drive is disconnected from the target");
-        loop {
-            match commands.recv() {
+        while st.ejected {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            match st.commands.recv_timeout(Duration::from_millis(200)) {
                 Ok(Command::Eject) => eprintln!("virtual media: already ejected"),
-                Ok(Command::Insert) => match img.reopen() {
-                    Ok(()) => break,
+                Ok(Command::Insert) => match st.img.reopen() {
+                    Ok(()) => {
+                        eprintln!("virtual media: inserting {}", st.img.path);
+                        st.ejected = false;
+                    }
                     Err(e) => eprintln!("virtual media: {e:#}"),
                 },
-                Err(_) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         }
-        eprintln!("virtual media: inserting {}", img.path);
+        let mut s = connect()?;
+        let msp = new_msp(&st.img);
+        match run_media(&mut *s, &mut st.img, msp, &st.commands, stop)? {
+            MediaEnd::Stopped => return Ok(()),
+            MediaEnd::Ejected => {
+                drop(s);
+                st.ejected = true;
+                eprintln!("virtual media: ejected; the drive is disconnected from the target");
+            }
+        }
     }
 }
 
-/// Runs one MSP connection until the user ejects (Ok), or the KVM ends it or
-/// the connection drops (Err).
+enum MediaEnd {
+    Ejected,
+    Stopped,
+}
+
+/// Runs one MSP connection until the user ejects or `stop` is set (Ok), or
+/// the KVM ends it or the connection drops (Err).
 fn run_media<S: Read + Write + ?Sized>(
     s: &mut S,
     img: &mut Image,
     mut msp: Msp,
     commands: &Receiver<Command>,
-) -> Result<()> {
+    stop: &AtomicBool,
+) -> Result<MediaEnd> {
     let mount_deadline = Instant::now() + Duration::from_secs(15);
     let mut last_check = Instant::now();
     let mut insert_started: Option<Instant> = None;
@@ -380,6 +571,9 @@ fn run_media<S: Read + Write + ?Sized>(
     let mut buf = Vec::new();
     let mut tmp = vec![0u8; 64 * 1024];
     loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(MediaEnd::Stopped);
+        }
         // While mounted, act on UI commands and on the image file being
         // replaced; stop waiting for an insert the KVM doesn't answer.
         if let Some(t) = insert_started {
@@ -402,7 +596,7 @@ fn run_media<S: Read + Write + ?Sized>(
             match cmd {
                 Some(Command::Eject) => {
                     eprintln!("virtual media: ejecting");
-                    return Ok(());
+                    return Ok(MediaEnd::Ejected);
                 }
                 Some(Command::Insert) if !msp.is_idle() => {
                     eprintln!("virtual media: busy with an insert; ignoring this one")
@@ -618,7 +812,7 @@ mod tests {
         let mut f = Fake { chunks: chunks.into(), output: Vec::new() };
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Command::Insert).unwrap();
-        let err = run_media(&mut f, &mut img, msp, &rx).unwrap_err();
+        let err = run_media(&mut f, &mut img, msp, &rx, &AtomicBool::new(false)).err().unwrap();
         assert!(err.to_string().contains("ended the session"), "{err}");
 
         let mut want = mount(1);
@@ -653,9 +847,62 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             tx2.send(Command::Insert).unwrap();
         });
-        let err = serve_media(connect, |img: &Image| Msp::new("t", 0, 23, img.medium), img, rx).unwrap_err();
+        let mut st = MediaState { img, commands: rx, ejected: false };
+        let new_msp = |img: &Image| Msp::new("t", 0, 23, img.medium);
+        let err = serve_media(connect, new_msp, &mut st, &AtomicBool::new(false)).unwrap_err();
         assert!(err.to_string().contains("ended the session"), "{err}");
         assert_eq!(conns, 2);
+        assert!(!st.ejected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn backoff_doubles_to_a_cap_and_resets() {
+        let mut b = Backoff::new();
+        let secs: Vec<u64> = (0..7).map(|_| b.next().as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30]);
+        b.reset();
+        assert_eq!(b.next().as_secs(), 1);
+    }
+
+    #[test]
+    fn media_state_survives_a_reconnect() {
+        let path = iso("handoff", 2);
+        let img = Image::open(path.to_str().unwrap(), true, false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The user ejected during the first session.
+        let slot: MediaSlot = Arc::new(Mutex::new(Some(MediaState { img, commands: rx, ejected: true })));
+        let new_msp = |img: &Image| Msp::new("t", 0, 23, img.medium);
+
+        // Session 1 waits for an insert until its console goes away.
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let t = {
+            let (slot, stop1) = (slot.clone(), stop1.clone());
+            std::thread::spawn(move || {
+                let connect = || -> Result<Box<Fake>> { bail!("should stay ejected") };
+                media_thread(&slot, &stop1, connect, new_msp);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(slot.lock().unwrap().is_none(), "session 1 holds the image");
+        stop1.store(true, Ordering::Release);
+        t.join().unwrap();
+        assert!(slot.lock().unwrap().as_ref().unwrap().ejected, "still ejected after the reconnect");
+
+        // Session 2 picks it up; an insert then mounts on a new connection.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        tx.send(Command::Insert).unwrap();
+        let mut conns = 0;
+        let s2 = stop2.clone();
+        let connect = || -> Result<Box<Fake>> {
+            conns += 1;
+            s2.store(true, Ordering::Release); // the console drops right after
+            let chunks = vec![b"e-RIC MSP 01.06\n".to_vec(), ok(), ok()];
+            Ok(Box::new(Fake { chunks: chunks.into(), output: Vec::new() }))
+        };
+        media_thread(&slot, &stop2, connect, new_msp);
+        assert_eq!(conns, 1);
+        assert!(!slot.lock().unwrap().as_ref().unwrap().ejected);
         std::fs::remove_file(path).unwrap();
     }
 }
