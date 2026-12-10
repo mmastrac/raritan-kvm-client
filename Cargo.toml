@@ -1,0 +1,18 @@
+[package]
+name = "raritan-kvm-client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Minimal display + keyboard client for the Raritan Dominion KX II"
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1"
+openssl = { version = "0.10.82", features = ["vendored"] }
+pollster = "0.4"
+rpassword = "7.5.5"
+wgpu = "25"
+winit = "0.30"
+
+[dev-dependencies]
+serde_json = "1"
