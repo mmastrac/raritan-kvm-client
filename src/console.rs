@@ -19,7 +19,14 @@ use std::collections::{BTreeSet, VecDeque};
 
 use anyhow::{bail, Result};
 
-use crate::protocol::{self, Framebuffer};
+use crate::protocol::{self, Framebuffer, MouseMode};
+
+/// The KVM's mouse modes for this port, from its ServerCommands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MouseInfo {
+    pub current: Option<MouseMode>,
+    pub supported: Vec<MouseMode>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
@@ -43,6 +50,8 @@ pub enum Event {
     BadRect(String),
     /// Bytes skipped after a message type we can't size.
     Skipped { bytes: usize, total: usize },
+    /// The current or supported mouse modes changed.
+    Mouse(MouseInfo),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +77,7 @@ pub struct Console {
     vm_reported: bool,
     reported_types: BTreeSet<u8>,
     reported_encodings: BTreeSet<i32>,
+    mouse: MouseInfo,
     total_skipped: usize,
 }
 
@@ -103,6 +113,7 @@ impl Console {
             vm_reported: false,
             reported_types: BTreeSet::new(),
             reported_encodings: BTreeSet::new(),
+            mouse: MouseInfo::default(),
             total_skipped: 0,
         }
     }
@@ -191,6 +202,22 @@ impl Console {
                 self.vm_reported = true;
                 self.events.push_back(Event::VirtualMedia { server_id, config: config.clone() });
             }
+        }
+        let before = self.mouse.clone();
+        for (name, value) in &seen.server_commands {
+            let yes = value.eq_ignore_ascii_case("yes");
+            if name.eq_ignore_ascii_case("current_mouse_mode") {
+                self.mouse.current = MouseMode::from_wire(value);
+            } else if let Some(m) = name.strip_prefix("support_mouse_").and_then(MouseMode::from_wire) {
+                self.mouse.supported.retain(|s| *s != m);
+                if yes {
+                    self.mouse.supported.push(m);
+                }
+            }
+        }
+        if self.mouse != before {
+            self.mouse.supported.sort_by_key(|m| MouseMode::ALL.iter().position(|a| a == m));
+            self.events.push_back(Event::Mouse(self.mouse.clone()));
         }
         for serial in &seen.ping_requests {
             self.tx.push_back(protocol::ping_reply(*serial).to_vec());

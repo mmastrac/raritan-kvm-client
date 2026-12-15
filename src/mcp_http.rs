@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::agent::{self, Host};
+use crate::console::MouseInfo;
 use crate::net::Shared;
 
 const MAX_BODY: usize = 1 << 20;
@@ -51,6 +52,10 @@ impl Host for NativeHost {
 
     fn send(&mut self, msg: Vec<u8>) {
         let _ = self.input.send(msg);
+    }
+
+    fn mouse(&self) -> MouseInfo {
+        self.shared.mouse.lock().unwrap().clone()
     }
 
     fn sleep(&mut self, ms: u64) {
@@ -213,6 +218,9 @@ mod tests {
         }
         fn send(&mut self, _: Vec<u8>) {}
         fn sleep(&mut self, _: u64) {}
+        fn mouse(&self) -> MouseInfo {
+            MouseInfo::default()
+        }
     }
 
     fn roundtrip(port: u16, req: &str) -> String {

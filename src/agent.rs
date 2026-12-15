@@ -7,6 +7,8 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use winit::keyboard::KeyCode as K;
 
+use crate::console::MouseInfo;
+use crate::protocol::MouseMode;
 use crate::{keymap, protocol};
 
 /// What the tools need from the running client.
@@ -18,6 +20,8 @@ pub trait Host {
     /// Queues one message for the console.
     fn send(&mut self, msg: Vec<u8>);
     fn sleep(&mut self, ms: u64);
+    /// The KVM's current and supported mouse modes.
+    fn mouse(&self) -> MouseInfo;
 }
 
 pub const SERVER_NAME: &str = "raritan-kvm-client";
@@ -117,7 +121,9 @@ fn initialize(params: &Value) -> Value {
             screen pixels of the target, as in the latest screenshot (top-left is 0,0). \
             Take a screenshot first; input is not echoed, so take another to see the result. \
             Keys and buttons held with key_down / mouse_down stay down until key_up / mouse_up or \
-            release_all.",
+            release_all. Positions are exact only in absolute mouse mode (see mouse_mode). In \
+            intelligent and standard mode the KVM turns them into relative movement, so the target's \
+            cursor can drift: run mouse_sync in intelligent mode, and check where the cursor really is.",
     })
 }
 
@@ -215,6 +221,24 @@ fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": with(json!({ "button": button })) },
         },
         {
+            "name": "mouse_mode",
+            "description": "Report the KVM's mouse mode for this port and the modes it supports, or switch to \
+                another: absolute (exact positions; needs a target with absolute USB pointer support), \
+                intelligent (the KVM aligns relative movement with the target's cursor; run mouse_sync \
+                after switching) or standard (plain relative movement).",
+            "inputSchema": { "type": "object", "properties": {
+                "mode": { "type": "string", "enum": ["absolute", "intelligent", "standard"],
+                    "description": "Leave out to only report" },
+            } },
+        },
+        {
+            "name": "mouse_sync",
+            "description": "Ask the KVM to realign the target's cursor with ours (intelligent mode).",
+            "inputSchema": { "type": "object", "properties": {
+                "kind": { "type": "string", "enum": ["normal", "hard", "fast"], "default": "normal" },
+            } },
+        },
+        {
             "name": "release_all",
             "description": "Release every key and mouse button held with key_down or mouse_down.",
             "inputSchema": { "type": "object", "properties": {} },
@@ -247,9 +271,10 @@ fn run_tool(name: &str, a: &Value, host: &mut dyn Host, held: &mut Held) -> Resu
             let (w, h, png, status) = host.screenshot()?;
             let d = held.describe();
             let keys = if d.is_empty() { String::new() } else { format!("; holding {d}") };
+            let mouse = host.mouse().current.map_or(String::new(), |m| format!("; mouse {}", m.name()));
             Ok(json!([
                 { "type": "image", "data": base64(&png), "mimeType": "image/png" },
-                { "type": "text", "text": format!("screen {w}x{h}; {status}{keys}") },
+                { "type": "text", "text": format!("screen {w}x{h}; {status}{mouse}{keys}") },
             ]))
         }
         "mouse_move" => {
@@ -373,6 +398,37 @@ fn run_tool(name: &str, a: &Value, host: &mut dyn Host, held: &mut Held) -> Resu
             held.pointer(host, x, y, 0, 0);
             Ok(holding(held))
         }
+        "mouse_mode" => {
+            let info = host.mouse();
+            let Some(want) = arg_str(a, "mode") else { return text(describe_mouse(&info)) };
+            let mode = MouseMode::from_name(want).with_context(|| format!("unknown mouse mode {want:?}"))?;
+            if !info.supported.is_empty() && !info.supported.contains(&mode) {
+                bail!("the KVM doesn't offer {want} mode here; {}", describe_mouse(&info));
+            }
+            if info.current == Some(mode) {
+                return text(describe_mouse(&info));
+            }
+            host.send(protocol::set_mouse_mode(mode));
+            // The KVM confirms with a ServerCommand.
+            for _ in 0..30 {
+                host.sleep(100);
+                let now = host.mouse();
+                if now.current == Some(mode) {
+                    return text(describe_mouse(&now));
+                }
+            }
+            bail!("the KVM didn't confirm the switch to {want} mode; {}", describe_mouse(&host.mouse()))
+        }
+        "mouse_sync" => {
+            let kind = match arg_str(a, "kind").unwrap_or("normal") {
+                "normal" => 0,
+                "hard" => 1,
+                "fast" => 2,
+                k => bail!("unknown sync kind {k:?}"),
+            };
+            host.send(protocol::mouse_sync(kind).to_vec());
+            text("asked the KVM to sync the mouse")
+        }
         "release_all" => {
             let (keys, buttons) = (held.keys.len(), held.buttons.count_ones());
             for (k, _) in std::mem::take(&mut held.keys).into_iter().rev() {
@@ -400,6 +456,13 @@ fn chord_names(a: &Value) -> Result<Vec<&str>> {
         Some(p) => p.split('+').chain(["+"]).collect(),
         None => spec.split('+').collect(),
     })
+}
+
+fn describe_mouse(m: &MouseInfo) -> String {
+    let cur = m.current.map_or("not reported yet", |c| c.name());
+    let sup: Vec<&str> = m.supported.iter().map(|m| m.name()).collect();
+    let sup = if sup.is_empty() { "not reported yet".to_string() } else { sup.join(", ") };
+    format!("mouse mode: {cur}; supported: {sup}")
 }
 
 fn holding(held: &Held) -> Value {
@@ -610,6 +673,8 @@ mod tests {
         sent: Vec<Vec<u8>>,
         slept: u64,
         held: Held,
+        mouse: MouseInfo,
+        accept_mode: bool,
     }
     impl Host for Fake {
         fn screen_size(&self) -> (u32, u32) {
@@ -623,6 +688,16 @@ mod tests {
         }
         fn sleep(&mut self, ms: u64) {
             self.slept += ms;
+            // The KVM confirms a mode switch shortly after it's asked.
+            if let Some(m) = self.sent.last().filter(|m| m[0] == 155) {
+                let wire = std::str::from_utf8(&m[3 + m[1] as usize..]).unwrap();
+                if self.accept_mode {
+                    self.mouse.current = MouseMode::from_wire(wire);
+                }
+            }
+        }
+        fn mouse(&self) -> MouseInfo {
+            self.mouse.clone()
         }
     }
 
@@ -656,7 +731,7 @@ mod tests {
             names,
             [
                 "screenshot", "mouse_move", "click", "drag", "scroll", "type_text", "press_keys", "key_down", "key_up",
-                "mouse_down", "mouse_up", "release_all"
+                "mouse_down", "mouse_up", "mouse_mode", "mouse_sync", "release_all"
             ]
         );
         assert_eq!(rpc(&mut h, "nope", json!({}))["error"]["code"], -32601);
@@ -755,6 +830,38 @@ mod tests {
         let rb = protocol::BUTTON_RIGHT;
         assert_eq!(h.sent, [u(ctrl), p(30, 40, rb), u(shift), p(30, 40, 0)]);
         assert_eq!(tool(&mut h, "release_all", json!({}))["content"][0]["text"], "released 0 keys and 0 mouse buttons");
+    }
+
+    #[test]
+    fn mouse_modes() {
+        let mut h = Fake {
+            mouse: MouseInfo { current: Some(MouseMode::Absolute), supported: MouseMode::ALL.to_vec() },
+            accept_mode: true,
+            ..Default::default()
+        };
+        let text = |r: Value| r["content"][0]["text"].as_str().unwrap().to_string();
+        assert_eq!(
+            text(tool(&mut h, "mouse_mode", json!({}))),
+            "mouse mode: absolute; supported: absolute, intelligent, standard"
+        );
+        assert!(h.sent.is_empty());
+        let r = tool(&mut h, "mouse_mode", json!({ "mode": "standard" }));
+        assert_eq!(text(r), "mouse mode: standard; supported: absolute, intelligent, standard");
+        assert_eq!(h.sent, [protocol::set_mouse_mode(MouseMode::Standard)]);
+        let shot = tool(&mut h, "screenshot", json!({}));
+        assert_eq!(shot["content"][1]["text"], "screen 1024x768; connected to pi-c; mouse standard");
+
+        // Unsupported, or never confirmed.
+        h.mouse.supported = vec![MouseMode::Absolute, MouseMode::Standard];
+        assert_eq!(tool(&mut h, "mouse_mode", json!({ "mode": "intelligent" }))["isError"], true);
+        h.accept_mode = false;
+        let r = tool(&mut h, "mouse_mode", json!({ "mode": "absolute" }));
+        assert_eq!(r["isError"], true);
+        assert!(text(r).contains("didn't confirm"));
+
+        h.sent.clear();
+        tool(&mut h, "mouse_sync", json!({ "kind": "hard" }));
+        assert_eq!(h.sent, [vec![134, 1]]);
     }
 
     #[test]

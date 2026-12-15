@@ -85,6 +85,8 @@ pub struct Decoded {
     pub bad_rects: Vec<String>,
     /// Framebuffer size announced by a ServerFBFormat message.
     pub resized: Option<(u32, u32)>,
+    /// ServerCommand (type 132) name/value pairs, e.g. the mouse modes.
+    pub server_commands: Vec<(String, String)>,
     /// Bytes skipped to resync after a message type we can't size.
     pub skipped: usize,
 }
@@ -248,6 +250,12 @@ pub fn decode_messages(buf: &[u8], fb: &mut Framebuffer) -> Result<(usize, Decod
                     seen.resized = Some((w, h));
                 }
             }
+            msg::SERVER_COMMAND => {
+                // type, u8, u16 name len, u16 value len, name, value
+                let n = u16::from_be_bytes([m[2], m[3]]) as usize;
+                let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+                seen.server_commands.push((text(&m[6..6 + n]), text(&m[6 + n..])));
+            }
             t => {
                 if t == msg::SERVER_INIT {
                     seen.server_id = Some(u32::from_be_bytes([m[4], m[5], m[6], m[7]]));
@@ -396,13 +404,79 @@ pub const BUTTON_RIGHT: u8 = 4;
 
 /// Absolute PointerEvent (vendor RfbPointerEventMsgV01_22): type 5, u8
 /// buttons, u16 x, u16 y (framebuffer pixels), u16 z (wheel notches, signed,
-/// positive = scroll down).
+/// positive = scroll down). In the KVM's intelligent and standard mouse modes
+/// it turns these into relative movement for the target. (The same message
+/// with type 147 carries relative deltas, but the KX II 2.7 doesn't act on
+/// it.)
 pub fn pointer_event(x: u16, y: u16, wheel: i16, buttons: u8) -> [u8; 8] {
     let mut m = [5, buttons, 0, 0, 0, 0, 0, 0];
     m[2..4].copy_from_slice(&x.to_be_bytes());
     m[4..6].copy_from_slice(&y.to_be_bytes());
     m[6..8].copy_from_slice(&wheel.to_be_bytes());
     m
+}
+
+/// The KVM's mouse modes (vendor RCCore.MouseMode), named as in its UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseMode {
+    /// Absolute positions; needs a target that supports an absolute USB
+    /// pointer.
+    Absolute,
+    /// "Intelligent": relative movement the KVM aligns with the target's
+    /// cursor (vendor AUTOMATIC).
+    Intelligent,
+    /// "Standard": plain relative movement (vendor STANDARD).
+    Standard,
+}
+
+impl MouseMode {
+    pub const ALL: [MouseMode; 3] = [MouseMode::Absolute, MouseMode::Intelligent, MouseMode::Standard];
+
+    /// The value in `current_mouse_mode` and the `support_mouse_*` names.
+    pub fn wire(self) -> &'static str {
+        match self {
+            MouseMode::Absolute => "absolute",
+            MouseMode::Intelligent => "auto",
+            MouseMode::Standard => "direct",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.wire().eq_ignore_ascii_case(s))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MouseMode::Absolute => "absolute",
+            MouseMode::Intelligent => "intelligent",
+            MouseMode::Standard => "standard",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(s))
+    }
+}
+
+/// SetConnectionParameter (vendor RfbSetConnectionParameterMsgV01_27):
+/// type 155, u8 key len, u8 value len, key, value.
+pub fn set_connection_parameter(key: &str, value: &str) -> Vec<u8> {
+    let mut m = vec![155, key.len() as u8, value.len() as u8];
+    m.extend_from_slice(key.as_bytes());
+    m.extend_from_slice(value.as_bytes());
+    m
+}
+
+/// Asks the KVM to switch mouse mode; it confirms with a ServerCommand.
+pub fn set_mouse_mode(mode: MouseMode) -> Vec<u8> {
+    set_connection_parameter("current_mouse_mode", mode.wire())
+}
+
+/// MouseSync (vendor RfbMouseSyncEventMsgV01_22): type 134, kind
+/// (0 normal, 1 hard, 2 fast). Realigns the target's cursor in Intelligent
+/// mode.
+pub fn mouse_sync(kind: u8) -> [u8; 2] {
+    [134, kind]
 }
 
 /// RFB-style FramebufferUpdateRequest (type 3).
@@ -434,6 +508,20 @@ pub fn ping(serial: u32) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_messages() {
+        assert_eq!(set_mouse_mode(MouseMode::Intelligent), b"\x9b\x12\x04current_mouse_modeauto");
+        assert_eq!(mouse_sync(1), [134, 1]);
+        assert_eq!(MouseMode::from_wire("DIRECT"), Some(MouseMode::Standard));
+        assert_eq!(MouseMode::from_name("intelligent"), Some(MouseMode::Intelligent));
+
+        let mut m = vec![132, 0, 0, 18, 0, 8];
+        m.extend(b"current_mouse_modeabsolute");
+        let (used, seen) = decode_messages(&m, &mut Framebuffer::new(8, 8)).unwrap();
+        assert_eq!(used, m.len());
+        assert_eq!(seen.server_commands, [("current_mouse_mode".to_string(), "absolute".to_string())]);
+    }
 
     #[test]
     fn pointer_event_layout() {
@@ -529,7 +617,9 @@ mod tests {
         let (used, seen) = decode_messages(&stream, &mut fb).unwrap();
         assert_eq!(used, stream.len());
         assert_eq!(seen.skipped, 0);
-        assert_eq!(seen.ignored.len(), msgs.len() - 1);
+        // All but the format change and the server command are ignored.
+        assert_eq!(seen.ignored.len(), msgs.len() - 2);
+        assert_eq!(seen.server_commands, [("video".to_string(), "no".to_string())]);
         assert_eq!(seen.resized, Some((1024, 768)));
         assert_eq!(seen.server_id, Some(23));
         assert_eq!(seen.vm_config.as_deref(), Some(&[0x19, 0x1c][..]));

@@ -47,11 +47,15 @@ pub struct Shared {
     pub dirty: AtomicBool,
     /// Latest connection status, as also passed to the [`Status`] callback.
     pub status: Mutex<String>,
+    /// The KVM's mouse modes for the open port.
+    pub mouse: Mutex<console::MouseInfo>,
 }
 
 impl Shared {
     pub fn new(w: u32, h: u32) -> Self {
-        Self { fb: Mutex::new(Framebuffer::new(w, h)), dirty: AtomicBool::new(true), status: Mutex::new("connecting".into()) }
+        Self { fb: Mutex::new(Framebuffer::new(w, h)), dirty: AtomicBool::new(true), status: Mutex::new("connecting".into()),
+            mouse: Mutex::default(),
+        }
     }
 
     fn report(&self, status: &Status, msg: String) {
@@ -487,6 +491,15 @@ fn run_console(
                     if let Some(start) = on_vm.take() {
                         start(server_id, &config);
                     }
+                }
+                console::Event::Mouse(m) => {
+                    let names = |ms: &[protocol::MouseMode]| ms.iter().map(|m| m.name()).collect::<Vec<_>>().join(", ");
+                    // The KVM reports support one mode at a time, then the
+                    // current one; log once it's complete.
+                    if let Some(cur) = m.current {
+                        eprintln!("mouse mode: {} (supported: {})", cur.name(), names(&m.supported));
+                    }
+                    *shared.mouse.lock().unwrap() = m;
                 }
                 console::Event::Ignored(t) => eprintln!("ignoring server message type {t} (logged once)"),
                 console::Event::UnsupportedEncoding(e) => {
