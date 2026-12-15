@@ -45,11 +45,18 @@ pub enum Source {
 pub struct Shared {
     pub fb: Mutex<Framebuffer>,
     pub dirty: AtomicBool,
+    /// Latest connection status, as also passed to the [`Status`] callback.
+    pub status: Mutex<String>,
 }
 
 impl Shared {
     pub fn new(w: u32, h: u32) -> Self {
-        Self { fb: Mutex::new(Framebuffer::new(w, h)), dirty: AtomicBool::new(true) }
+        Self { fb: Mutex::new(Framebuffer::new(w, h)), dirty: AtomicBool::new(true), status: Mutex::new("connecting".into()) }
+    }
+
+    fn report(&self, status: &Status, msg: String) {
+        *self.status.lock().unwrap() = msg.clone();
+        status(msg);
     }
 }
 
@@ -120,9 +127,9 @@ fn connect_loop(mut c: Connect, shared: &Shared, keys: &Receiver<Vec<u8>>, wake:
         let delay = backoff.next();
         let msg = format!("{e:#}; reconnecting in {} s", delay.as_secs());
         eprintln!("connection: {msg}");
-        status(msg);
+        shared.report(status, msg);
         std::thread::sleep(delay);
-        status("reconnecting".into());
+        shared.report(status, "reconnecting".into());
     }
 }
 
@@ -469,7 +476,7 @@ fn run_console(
                 console::Event::Banner(b) => eprintln!("console banner: {b:?}"),
                 console::Event::Running => {
                     *running = true;
-                    status(label.to_string());
+                    shared.report(status, format!("connected to {label}"));
                 }
                 console::Event::Updated => redraw(),
                 console::Event::Resized(w, h) => {
@@ -674,6 +681,7 @@ fn replay(path: &str, shared: &Shared, keys: Receiver<Vec<u8>>, wake: &Wake) -> 
         "replay: {} updates, {} pings, {} of {} bytes decoded",
         seen.updates, seen.pings, used, data.len()
     );
+    *shared.status.lock().unwrap() = format!("replay of {path}");
     shared.dirty.store(true, Ordering::Release);
     wake();
     // No KVM to talk to: just show what would be sent.

@@ -34,7 +34,11 @@ options:
                      (re-)inserts it; replacing the file re-inserts it too.
   --skip-handshake   assume the console stream is already past the handshake
                      (no login; for relays)
-  --replay FILE      decode a captured server->client stream instead of connecting";
+  --replay FILE      decode a captured server->client stream instead of connecting
+  --mcp ADDR         serve MCP tools (screenshot, click, type, ...) for agents
+                     at http://ADDR/mcp; a bare port means 127.0.0.1:PORT.
+                     There is no authentication: keep it on localhost
+  --headless         no window (use with --mcp)";
 
 #[derive(Debug)]
 enum UserEvent {
@@ -58,6 +62,8 @@ fn main() -> Result<()> {
     let mut media: Option<(String, bool)> = None;
     let (vm_tx, vm_rx) = mpsc::channel();
     let mut vm_write = false;
+    let mut mcp: Option<String> = None;
+    let mut headless = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--replay" => replay = Some(args.next().context("--replay needs a file")?),
@@ -67,6 +73,8 @@ fn main() -> Result<()> {
             "--iso" => media = Some((args.next().context("--iso needs a file")?, true)),
             "--image" => media = Some((args.next().context("--image needs a file")?, false)),
             "--vm-write" => vm_write = true,
+            "--mcp" => mcp = Some(args.next().context("--mcp needs an address or port")?),
+            "--headless" => headless = true,
             "--user" => user = Some(args.next().context("--user needs a name")?),
             "--target" => target_port = Some(args.next().context("--target needs a port")?),
             "--control-port" => control_port = args.next().context("--control-port needs N")?.parse()?,
@@ -121,10 +129,23 @@ fn main() -> Result<()> {
         (None, None) => bail!("{USAGE}"),
     };
 
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    let proxy = event_loop.create_proxy();
     let shared = Arc::new(Shared::new(w, h));
     let (key_tx, key_rx) = mpsc::channel();
+
+    if let Some(addr) = &mcp {
+        let listener = raritan_kvm_client::mcp_http::bind(addr)?;
+        let host = raritan_kvm_client::mcp_http::NativeHost { shared: shared.clone(), input: key_tx.clone() };
+        std::thread::spawn(move || raritan_kvm_client::mcp_http::serve(listener, host));
+    } else if headless {
+        bail!("--headless needs --mcp, or nothing could see the screen");
+    }
+    if headless {
+        let status = Box::new(|s: String| eprintln!("status: {s}"));
+        return net::run(source, shared, key_rx, Box::new(|| {}), status);
+    }
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
 
     {
         let shared = shared.clone();

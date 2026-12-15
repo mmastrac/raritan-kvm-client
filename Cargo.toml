@@ -9,8 +9,10 @@ description = "Minimal display + keyboard client for the Raritan Dominion KX II"
 anyhow = "1"
 bytemuck = "1"
 openssl = { version = "0.10.82", features = ["vendored"] }
+png = "0.17"
 pollster = "0.4"
 rpassword = "7.5.5"
+serde_json = "1"
 wgpu = "25"
 winit = "0.30"
 
