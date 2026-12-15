@@ -29,8 +29,50 @@ const KEY_GAP_MS: u64 = 15;
 const CLICK_GAP_MS: u64 = 40;
 const MAX_DELAY_MS: u64 = 10_000;
 
-/// Handles one JSON-RPC message; None for notifications (no reply).
-pub fn handle(msg: &Value, host: &mut dyn Host) -> Option<Value> {
+/// Tool state across requests: what the agent is holding down.
+#[derive(Default)]
+pub struct Agent {
+    held: Held,
+}
+
+#[derive(Default)]
+struct Held {
+    /// Key number and the name the agent used, in press order.
+    keys: Vec<(u8, String)>,
+    /// Mouse buttons held with mouse_down; every pointer event carries them.
+    buttons: u8,
+    /// Last pointer position sent.
+    pos: Option<(u16, u16)>,
+}
+
+impl Held {
+    fn pointer(&mut self, host: &mut dyn Host, x: u16, y: u16, wheel: i16, extra: u8) {
+        host.send(protocol::pointer_event(x, y, wheel, self.buttons | extra).to_vec());
+        self.pos = Some((x, y));
+    }
+
+    fn describe(&self) -> String {
+        let mut parts: Vec<String> = self.keys.iter().map(|(_, n)| n.clone()).collect();
+        for (b, n) in BUTTONS {
+            if self.buttons & b != 0 {
+                parts.push(format!("{n} button"));
+            }
+        }
+        parts.join("+")
+    }
+}
+
+const BUTTONS: [(u8, &str); 3] =
+    [(protocol::BUTTON_LEFT, "left"), (protocol::BUTTON_MIDDLE, "middle"), (protocol::BUTTON_RIGHT, "right")];
+
+impl Agent {
+    /// Handles one JSON-RPC message; None for notifications (no reply).
+    pub fn handle(&mut self, msg: &Value, host: &mut dyn Host) -> Option<Value> {
+        handle(msg, host, &mut self.held)
+    }
+}
+
+fn handle(msg: &Value, host: &mut dyn Host, held: &mut Held) -> Option<Value> {
     let id = msg.get("id").cloned();
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -46,7 +88,7 @@ pub fn handle(msg: &Value, host: &mut dyn Host) -> Option<Value> {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => return Some(ok(id, call(&params, host))),
+        "tools/call" => return Some(ok(id, call(&params, host, held))),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
     Some(match result {
@@ -73,7 +115,9 @@ fn initialize(params: &Value) -> Value {
         "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
         "instructions": "Controls a computer through a Raritan KX II KVM. Coordinates are \
             screen pixels of the target, as in the latest screenshot (top-left is 0,0). \
-            Take a screenshot first; input is not echoed, so take another to see the result.",
+            Take a screenshot first; input is not echoed, so take another to see the result. \
+            Keys and buttons held with key_down / mouse_down stay down until key_up / mouse_up or \
+            release_all.",
     })
 }
 
@@ -144,15 +188,46 @@ fn tools() -> Value {
                 "keys": { "type": "string" },
             }, "required": ["keys"] },
         },
+        {
+            "name": "key_down",
+            "description": "Press and hold keys until key_up or release_keys, e.g. \"shift\" before a click to \
+                shift-click, or \"ctrl+alt\". Same key names as press_keys; '+' joins several.",
+            "inputSchema": { "type": "object", "properties": {
+                "keys": { "type": "string" },
+            }, "required": ["keys"] },
+        },
+        {
+            "name": "key_up",
+            "description": "Release keys held with key_down, e.g. \"shift\" or \"ctrl+alt\".",
+            "inputSchema": { "type": "object", "properties": {
+                "keys": { "type": "string" },
+            }, "required": ["keys"] },
+        },
+        {
+            "name": "mouse_down",
+            "description": "Press and hold a mouse button until mouse_up or release_all. Moves first if x and y \
+                are given. While held, mouse_move drags.",
+            "inputSchema": { "type": "object", "properties": with(json!({ "button": button })) },
+        },
+        {
+            "name": "mouse_up",
+            "description": "Release a mouse button held with mouse_down, after moving to x, y if given.",
+            "inputSchema": { "type": "object", "properties": with(json!({ "button": button })) },
+        },
+        {
+            "name": "release_all",
+            "description": "Release every key and mouse button held with key_down or mouse_down.",
+            "inputSchema": { "type": "object", "properties": {} },
+        },
     ])
 }
 
 /// Runs a tool. Failures are reported as tool errors (isError), which the
 /// model sees, rather than as JSON-RPC errors.
-fn call(params: &Value, host: &mut dyn Host) -> Value {
+fn call(params: &Value, host: &mut dyn Host, held: &mut Held) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    match run_tool(name, &args, host) {
+    match run_tool(name, &args, host, held) {
         Ok(content) => json!({ "content": content, "isError": false }),
         Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
     }
@@ -162,7 +237,7 @@ fn text(s: impl Into<String>) -> Result<Value> {
     Ok(json!([{ "type": "text", "text": s.into() }]))
 }
 
-fn run_tool(name: &str, a: &Value, host: &mut dyn Host) -> Result<Value> {
+fn run_tool(name: &str, a: &Value, host: &mut dyn Host, held: &mut Held) -> Result<Value> {
     match name {
         "screenshot" => {
             let delay = opt_u64(a, "delay_ms")?.unwrap_or(0).min(MAX_DELAY_MS);
@@ -170,26 +245,28 @@ fn run_tool(name: &str, a: &Value, host: &mut dyn Host) -> Result<Value> {
                 host.sleep(delay);
             }
             let (w, h, png, status) = host.screenshot()?;
+            let d = held.describe();
+            let keys = if d.is_empty() { String::new() } else { format!("; holding {d}") };
             Ok(json!([
                 { "type": "image", "data": base64(&png), "mimeType": "image/png" },
-                { "type": "text", "text": format!("screen {w}x{h}; {status}") },
+                { "type": "text", "text": format!("screen {w}x{h}; {status}{keys}") },
             ]))
         }
         "mouse_move" => {
             let (x, y) = point(a, "x", "y", host)?;
-            host.send(protocol::pointer_event(x, y, 0, 0).to_vec());
+            held.pointer(host, x, y, 0, 0);
             text(format!("moved to {x},{y}"))
         }
         "click" => {
             let (x, y) = point(a, "x", "y", host)?;
             let b = button(a)?;
             let count = opt_u64(a, "count")?.unwrap_or(1).clamp(1, 3);
-            host.send(protocol::pointer_event(x, y, 0, 0).to_vec());
+            held.pointer(host, x, y, 0, 0);
             for _ in 0..count {
                 host.sleep(CLICK_GAP_MS);
-                host.send(protocol::pointer_event(x, y, 0, b).to_vec());
+                held.pointer(host, x, y, 0, b);
                 host.sleep(CLICK_GAP_MS);
-                host.send(protocol::pointer_event(x, y, 0, 0).to_vec());
+                held.pointer(host, x, y, 0, 0);
             }
             text(format!("clicked {} at {x},{y}{}", arg_str(a, "button").unwrap_or("left"), times(count)))
         }
@@ -197,27 +274,27 @@ fn run_tool(name: &str, a: &Value, host: &mut dyn Host) -> Result<Value> {
             let (x1, y1) = point(a, "from_x", "from_y", host)?;
             let (x2, y2) = point(a, "to_x", "to_y", host)?;
             let b = button(a)?;
-            host.send(protocol::pointer_event(x1, y1, 0, 0).to_vec());
+            held.pointer(host, x1, y1, 0, 0);
             host.sleep(CLICK_GAP_MS);
-            host.send(protocol::pointer_event(x1, y1, 0, b).to_vec());
+            held.pointer(host, x1, y1, 0, b);
             // Move in steps so the target sees a drag, not a jump.
             const STEPS: i32 = 10;
             for i in 1..=STEPS {
                 let lerp = |a: u16, b: u16| (a as i32 + (b as i32 - a as i32) * i / STEPS) as u16;
                 host.sleep(KEY_GAP_MS);
-                host.send(protocol::pointer_event(lerp(x1, x2), lerp(y1, y2), 0, b).to_vec());
+                held.pointer(host, lerp(x1, x2), lerp(y1, y2), 0, b);
             }
             host.sleep(CLICK_GAP_MS);
-            host.send(protocol::pointer_event(x2, y2, 0, 0).to_vec());
+            held.pointer(host, x2, y2, 0, 0);
             text(format!("dragged from {x1},{y1} to {x2},{y2}"))
         }
         "scroll" => {
             let (x, y) = point(a, "x", "y", host)?;
             let amount = a.get("amount").and_then(Value::as_i64).context("amount must be an integer")?.clamp(-50, 50);
-            host.send(protocol::pointer_event(x, y, 0, 0).to_vec());
+            held.pointer(host, x, y, 0, 0);
             for _ in 0..amount.unsigned_abs() {
                 host.sleep(KEY_GAP_MS);
-                host.send(protocol::pointer_event(x, y, amount.signum() as i16, 0).to_vec());
+                held.pointer(host, x, y, amount.signum() as i16, 0);
             }
             text(format!("scrolled {amount} at {x},{y}"))
         }
@@ -238,8 +315,96 @@ fn run_tool(name: &str, a: &Value, host: &mut dyn Host) -> Result<Value> {
             }
             text(format!("pressed {spec}"))
         }
+        "key_down" => {
+            let names = chord_names(a)?;
+            let mut pressed = Vec::new();
+            for name in names {
+                let k = key_name(name)?;
+                if !held.keys.iter().any(|(h, _)| *h == k) && !pressed.iter().any(|(p, _)| *p == k) {
+                    pressed.push((k, name.to_string()));
+                }
+            }
+            for (k, name) in pressed {
+                host.send(protocol::key_message(k, true).to_vec());
+                host.sleep(KEY_GAP_MS);
+                held.keys.push((k, name));
+            }
+            text(format!("holding {}", held.describe()))
+        }
+        "key_up" => {
+            let names = chord_names(a)?;
+            let keys = names.iter().map(|n| key_name(n)).collect::<Result<Vec<u8>>>()?;
+            for (k, name) in keys.iter().zip(&names) {
+                if !held.keys.iter().any(|(h, _)| h == k) {
+                    bail!("{name} isn't held");
+                }
+            }
+            for k in keys.iter().rev() {
+                host.send(protocol::key_message(*k, false).to_vec());
+                host.sleep(KEY_GAP_MS);
+                held.keys.retain(|(h, _)| h != k);
+            }
+            Ok(holding(held))
+        }
+        "mouse_down" | "mouse_up" => {
+            let down = name == "mouse_down";
+            let b = button(a)?;
+            let (x, y) = if a.get("x").is_some() || a.get("y").is_some() {
+                point(a, "x", "y", host)?
+            } else {
+                held.pos.context("give x and y: the pointer hasn't been placed yet")?
+            };
+            let bname = arg_str(a, "button").unwrap_or("left");
+            if down && held.buttons & b != 0 {
+                bail!("the {bname} button is already held");
+            }
+            if !down && held.buttons & b == 0 {
+                bail!("the {bname} button isn't held");
+            }
+            if held.pos != Some((x, y)) {
+                held.pointer(host, x, y, 0, 0);
+                host.sleep(CLICK_GAP_MS);
+            }
+            if down {
+                held.buttons |= b;
+            } else {
+                held.buttons &= !b;
+            }
+            held.pointer(host, x, y, 0, 0);
+            Ok(holding(held))
+        }
+        "release_all" => {
+            let (keys, buttons) = (held.keys.len(), held.buttons.count_ones());
+            for (k, _) in std::mem::take(&mut held.keys).into_iter().rev() {
+                host.send(protocol::key_message(k, false).to_vec());
+                host.sleep(KEY_GAP_MS);
+            }
+            if held.buttons != 0 {
+                held.buttons = 0;
+                let (x, y) = held.pos.unwrap_or((0, 0));
+                held.pointer(host, x, y, 0, 0);
+            }
+            text(format!("released {keys} keys and {buttons} mouse buttons"))
+        }
         _ => bail!("unknown tool {name:?}"),
     }
+}
+
+/// The keys of one chord ("ctrl+alt"), for key_down / key_up.
+fn chord_names(a: &Value) -> Result<Vec<&str>> {
+    let spec = arg_str(a, "keys").context("keys must be a string")?.trim();
+    if spec.is_empty() || spec.contains(char::is_whitespace) {
+        bail!("give one chord, like \"shift\" or \"ctrl+alt\"");
+    }
+    Ok(match spec.strip_suffix("++") {
+        Some(p) => p.split('+').chain(["+"]).collect(),
+        None => spec.split('+').collect(),
+    })
+}
+
+fn holding(held: &Held) -> Value {
+    let d = held.describe();
+    json!([{ "type": "text", "text": if d.is_empty() { "nothing held".to_string() } else { format!("holding {d}") } }])
 }
 
 fn times(n: u64) -> String {
@@ -444,6 +609,7 @@ mod tests {
     struct Fake {
         sent: Vec<Vec<u8>>,
         slept: u64,
+        held: Held,
     }
     impl Host for Fake {
         fn screen_size(&self) -> (u32, u32) {
@@ -461,7 +627,10 @@ mod tests {
     }
 
     fn rpc(host: &mut Fake, method: &str, params: Value) -> Value {
-        handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), host).unwrap()
+        let mut held = std::mem::take(&mut host.held);
+        let r = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }), host, &mut held);
+        host.held = held;
+        r.unwrap()
     }
 
     fn tool(host: &mut Fake, name: &str, args: Value) -> Value {
@@ -476,14 +645,20 @@ mod tests {
         assert!(r["result"]["capabilities"]["tools"].is_object());
         let r = rpc(&mut h, "initialize", json!({ "protocolVersion": "1999-01-01" }));
         assert_eq!(r["result"]["protocolVersion"], PROTOCOL_VERSIONS[1]);
-        assert!(handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &mut h).is_none());
+        assert!(Agent::default().handle(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &mut h).is_none());
         let names: Vec<String> = rpc(&mut h, "tools/list", json!({}))["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(names, ["screenshot", "mouse_move", "click", "drag", "scroll", "type_text", "press_keys"]);
+        assert_eq!(
+            names,
+            [
+                "screenshot", "mouse_move", "click", "drag", "scroll", "type_text", "press_keys", "key_down", "key_up",
+                "mouse_down", "mouse_up", "release_all"
+            ]
+        );
         assert_eq!(rpc(&mut h, "nope", json!({}))["error"]["code"], -32601);
     }
 
@@ -542,6 +717,44 @@ mod tests {
         assert!(parse_keys("ctrl+bogus").is_err());
         assert!(parse_keys("f17").is_err());
         assert!(parse_keys("  ").is_err());
+    }
+
+    #[test]
+    fn held_keys_and_buttons() {
+        let mut h = Fake::default();
+        let (d, u) = (|k| protocol::key_message(k, true).to_vec(), |k| protocol::key_message(k, false).to_vec());
+        let p = |x, y, b| protocol::pointer_event(x, y, 0, b).to_vec();
+        let (ctrl, shift) = (kn(K::ControlLeft), kn(K::ShiftLeft));
+        const L: u8 = protocol::BUTTON_LEFT;
+
+        // Holding a key; pressing it again is a no-op.
+        assert_eq!(tool(&mut h, "key_down", json!({ "keys": "shift" }))["content"][0]["text"], "holding shift");
+        tool(&mut h, "key_down", json!({ "keys": "ctrl+shift" }));
+        assert_eq!(h.sent, [d(shift), d(ctrl)]);
+
+        // A button can't go down before the pointer has a position.
+        assert_eq!(tool(&mut h, "mouse_down", json!({}))["isError"], true);
+        h.sent.clear();
+        tool(&mut h, "mouse_down", json!({ "x": 10, "y": 20 }));
+        tool(&mut h, "mouse_move", json!({ "x": 30, "y": 40 })); // a drag
+        assert_eq!(h.sent, [p(10, 20, 0), p(10, 20, L), p(30, 40, L)]);
+        let shot = tool(&mut h, "screenshot", json!({}));
+        assert_eq!(shot["content"][1]["text"], "screen 1024x768; connected to pi-c; holding shift+ctrl+left button");
+
+        h.sent.clear();
+        tool(&mut h, "mouse_up", json!({}));
+        assert_eq!(h.sent, [p(30, 40, 0)]);
+        assert_eq!(tool(&mut h, "mouse_up", json!({}))["isError"], true);
+        assert_eq!(tool(&mut h, "key_up", json!({ "keys": "alt" }))["isError"], true);
+
+        h.sent.clear();
+        tool(&mut h, "key_up", json!({ "keys": "ctrl" }));
+        tool(&mut h, "mouse_down", json!({ "button": "right" }));
+        let r = tool(&mut h, "release_all", json!({}));
+        assert_eq!(r["content"][0]["text"], "released 1 keys and 1 mouse buttons");
+        let rb = protocol::BUTTON_RIGHT;
+        assert_eq!(h.sent, [u(ctrl), p(30, 40, rb), u(shift), p(30, 40, 0)]);
+        assert_eq!(tool(&mut h, "release_all", json!({}))["content"][0]["text"], "released 0 keys and 0 mouse buttons");
     }
 
     #[test]

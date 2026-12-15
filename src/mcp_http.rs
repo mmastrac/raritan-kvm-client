@@ -72,10 +72,11 @@ pub fn bind(addr: &str) -> Result<TcpListener> {
 
 /// Serves MCP forever (call from its own thread).
 pub fn serve(listener: TcpListener, mut host: impl Host) {
+    let mut agent = agent::Agent::default();
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
         let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
-        if let Err(e) = handle_conn(&mut conn, &mut host) {
+        if let Err(e) = handle_conn(&mut conn, &mut agent, &mut host) {
             let _ = respond(&mut conn, "400 Bad Request", "text/plain", format!("{e:#}\n").as_bytes(), &[]);
         }
     }
@@ -161,7 +162,7 @@ fn origin_ok(origin: Option<&str>) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn handle_conn(conn: &mut TcpStream, host: &mut dyn Host) -> Result<()> {
+fn handle_conn(conn: &mut TcpStream, agent: &mut agent::Agent, host: &mut dyn Host) -> Result<()> {
     let req = read_request(conn)?;
     if req.path != "/mcp" && req.path != "/" {
         return respond(conn, "404 Not Found", "text/plain", b"MCP endpoint is /mcp\n", &[]);
@@ -177,10 +178,10 @@ fn handle_conn(conn: &mut TcpStream, host: &mut dyn Host) -> Result<()> {
     let reply = match serde_json::from_slice::<Value>(&req.body) {
         Err(e) => Some(agent::parse_error(&e.to_string())),
         Ok(Value::Array(batch)) => {
-            let replies: Vec<Value> = batch.iter().filter_map(|m| agent::handle(m, host)).collect();
+            let replies: Vec<Value> = batch.iter().filter_map(|m| agent.handle(m, host)).collect();
             (!replies.is_empty()).then_some(Value::Array(replies))
         }
-        Ok(msg) => agent::handle(&msg, host),
+        Ok(msg) => agent.handle(&msg, host),
     };
     match reply {
         Some(v) => respond(conn, "200 OK", "application/json", &serde_json::to_vec(&v)?, &[]),
