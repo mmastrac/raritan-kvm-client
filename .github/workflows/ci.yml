@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: raritan-kvm-client
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  # Linux: X11, Wayland, xkbcommon, Vulkan and EGL are all dlopen()ed at
+  # runtime, which a fully static (musl) binary can't do. Instead everything
+  # else (OpenSSL included) is linked in and the binary is built against
+  # glibc 2.17, so it needs only the system's libc and runs on any distro
+  # from the last decade.
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo zigbuild --locked --release --target ${{ matrix.arch }}-unknown-linux-gnu.2.17
+      - name: Check the binary needs only glibc
+        run: |
+          bin=target/${{ matrix.arch }}-unknown-linux-gnu/release/$BIN
+          readelf -d "$bin" | grep NEEDED
+          if readelf -d "$bin" | grep NEEDED | grep -vE 'lib(c|m|dl|pthread|rt)\.so|ld-linux'; then
+            echo "unexpected shared library dependency" >&2
+            exit 1
+          fi
+      - name: Package
+        run: |
+          name=$BIN-linux-${{ matrix.arch }}
+          mkdir "$name"
+          cp target/${{ matrix.arch }}-unknown-linux-gnu/release/$BIN "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BIN }}-linux-${{ matrix.arch }}
+          path: ${{ env.BIN }}-linux-${{ matrix.arch }}.tar.gz
+
+  # macOS: one universal (arm64 + x86_64) binary. It links only system
+  # frameworks; OpenSSL is built in.
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release --target aarch64-apple-darwin
+      - run: cargo build --locked --release --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          name=$BIN-macos-universal
+          mkdir "$name"
+          lipo -create -output "$name/$BIN" \
+            target/aarch64-apple-darwin/release/$BIN \
+            target/x86_64-apple-darwin/release/$BIN
+          lipo -info "$name/$BIN"
+          otool -L "$name/$BIN"
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BIN }}-macos-universal
+          path: ${{ env.BIN }}-macos-universal.tar.gz
+
+  # Pushing a v* tag publishes the binaries as a GitHub release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --repo "$GITHUB_REPOSITORY" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
